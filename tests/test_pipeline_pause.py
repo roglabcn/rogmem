@@ -72,3 +72,25 @@ def test_pipeline_page_renders_the_switch(tmp_path, monkeypatch):
     assert "name='distill_paused' checked" in on
     assert "name='distill_paused'" in off
     assert "name='distill_paused' checked" not in off
+
+
+def test_paused_lease_does_no_vector_work(tmp_path, monkeypatch):
+    """暂停的 worker 不许再跑向量补齐：空转每轮碰库会把 core 的读锁死。"""
+    engine = _engine(tmp_path, monkeypatch)
+    _queue_one(engine, tmp_path)
+    engine.save_pipeline(dict(BASE, distill_paused=True))
+
+    calls = {"n": 0}
+    real = engine.ensure_pending_vectors
+
+    def spy():
+        calls["n"] += 1
+        return real()
+
+    monkeypatch.setattr(engine, "ensure_pending_vectors", spy)
+    assert engine.lease_next() is None  # 暂停：不取单位
+    assert calls["n"] == 0  # 且一次都不碰向量补齐
+
+    engine.save_pipeline(dict(BASE, distill_paused=False))
+    engine.lease_next()
+    assert calls["n"] == 1  # 抬起开关才重新开始

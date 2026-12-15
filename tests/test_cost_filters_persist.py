@@ -145,7 +145,11 @@ def _client(tmp_path, monkeypatch):
 
 
 def test_api_reuses_guard_decorator(tmp_path, monkeypatch):
-    """成本筛选复用 `_guard`。临时目录的口令豁免仍放行；正式目录收紧 `_admin_ok` 时这里跟着收紧。"""
+    """管理台当前 `_admin_ok` 永远放行（无口令环境），新端点同样复用 `_guard` 而非自建放行。
+
+    行为契约：匿名可写（与 `/admin/api/costs`、`/admin/api/settings/basic` 一致）。等真正装口令时，
+    `_admin_ok` 一处收紧，这个端点跟着收紧。此测守"复用，不自建旁路"。
+    """
     _open(tmp_path, monkeypatch)
     import inspect
 

@@ -188,7 +188,8 @@ def test_cancel_keeps_the_page_that_was_open_and_results_keep_their_id():
         server.shutdown()
 
 
-def test_back_returns_to_the_result_list_and_cancel_returns_to_the_previous_page():
+def test_title_back_returns_to_the_page_open_before_the_result():
+    """标题上的返回回到跳进来之前的那一页。搜索结果列表交给取消，不再占这个按钮。"""
     playwright = pytest.importorskip("playwright.sync_api")
     detail = _detail()
     detail["id"] = "hit-1"
@@ -201,19 +202,7 @@ def test_back_returns_to_the_result_list_and_cancel_returns_to_the_previous_page
         with playwright.sync_playwright() as pw:
             browser = pw.chromium.launch(headless=True)
             page = browser.new_page()
-            page.add_init_script(
-                _SEARCH_STUB
-                + """
-                try {
-                  sessionStorage.setItem("rogmem-crystal-nav-search", JSON.stringify({
-                    q: "灯塔",
-                    from: "/admin/crystals/c1?view=graph",
-                    items: [{id: "hit-1", name: "灯塔", excerpt: "一段摘录"}],
-                    view: "detail"
-                  }));
-                } catch (err) {}
-                """
-            )
+            page.add_init_script(_SEARCH_STUB)
             quoted = urllib.parse.quote(origin, safe="")
             page.goto(
                 f"http://{host}:{port}/admin/crystals/hit-1?q={urllib.parse.quote('灯塔')}&from={quoted}",
@@ -221,11 +210,6 @@ def test_back_returns_to_the_result_list_and_cancel_returns_to_the_previous_page
             )
             page.wait_for_selector("#crystal-search-back:not([hidden])")
             page.click("#crystal-search-back")
-            page.wait_for_selector(".nav-hits a")
-            assert "一段摘录" in (page.locator(".nav-hits").inner_text() or "")
-            assert "/admin/crystals/hit-1" in (page.locator(".nav-hits a").get_attribute("href") or "")
-            assert page.locator("#graph").count() == 1
-            page.click("#crystal-nav-cancel")
             page.wait_for_url("**/admin/crystals/c1?view=graph")
             browser.close()
     finally:

@@ -225,6 +225,41 @@ def test_a_reply_that_stopped_for_room_escalates_then_parks_instead_of_splicing(
     assert engine.MERGE_PARTIAL_NOTE in seen[1]
 
 
+def test_an_oversized_page_is_not_re_merged_when_the_draft_adds_nothing(tmp_path, monkeypatch):
+    """超页并页每次都要把整页旧文整段送进 prompt，是最贵的一次调用。草稿没有它还没有的
+    东西时不必花这次调用——程序按字节保留旧页，不丢内容。"""
+    from rogmem.engine import MERGE_SINGLE_CALL_CHARS
+
+    engine = _open(tmp_path, monkeypatch)
+    big = MERGE_SINGLE_CALL_CHARS + 1
+    engine.db().execute(
+        "INSERT INTO crystallizations(id,type,name,status,summary_json,chapters_json,body_md)"
+        " VALUES(?,?,?,'active','{}','{}',?)",
+        ("waikai", "人物", "外海", "甲" * big),
+    )
+    engine.db().commit()
+    merged = {"n": 0}
+
+    def produce(_text, _kind="", **_kwargs):
+        return {"payload_kind": "markdown", "pages": [{"name": "外海", "type": "人物", "body": "甲" * 40}]}
+
+    def merge(*_args, **_kwargs):
+        merged["n"] += 1
+        return "新页。", [], "", "", False, "", ""
+
+    monkeypatch.setattr(engine, "_produce_distill_payload", produce)
+    monkeypatch.setattr(engine, "_merge_existing_page", merge)
+    monkeypatch.setattr(engine, "_ask_sketch", lambda *_args, **_kwargs: "")
+    path = tmp_path / "scan" / "外海.txt"
+    path.parent.mkdir(exist_ok=True)
+    path.write_text("甲" * 60, encoding="utf-8")
+    opened = engine.ingest_file(path)
+    assert engine.pump_one() == opened["id"]
+    assert merged["n"] == 0  # 没有新东西，就不花这次并页调用
+    row = engine.db().execute("SELECT body_md FROM crystallizations WHERE name=?", ("外海",)).fetchone()
+    assert row["body_md"] == "甲" * big
+
+
 def test_a_page_too_big_for_one_reply_is_merged_by_the_sections_it_changed():
     """整页一次写不下（回复必然 finish=length），所以先问「只交回改动的小节」。"""
     from rogmem.engine import MERGE_SINGLE_CALL_CHARS, _merge_needs_partial
@@ -284,6 +319,40 @@ def test_the_over_size_merge_event_is_recorded_not_swallowed():
 
     assert "merge_partial" in EVENT_KINDS
     assert "page_folded" in EVENT_KINDS
+    assert "page_merge_over_cap" in EVENT_KINDS
+
+
+def test_a_merge_reply_far_bigger_than_old_plus_draft_is_flagged_as_a_runaway():
+    """真机见过一次并页把一趟执行逐条搬进页：旧页 4.5 万字 + 草稿 0.36 万字，一页落成 40 万字。"""
+    from rogmem.engine import FULL_REWRITE_FACTOR, FULL_REWRITE_SLACK, _merge_reply_over_cap
+
+    old = "甲" * 45000
+    draft = "乙" * 3600
+    runaway = "丙" * 402283
+    assert _merge_reply_over_cap(old, draft, runaway) is True
+    # 与 apply_integrate 的整篇重写上限同一口径
+    assert int(FULL_REWRITE_FACTOR * (len(old) + len(draft))) + FULL_REWRITE_SLACK == int(1.5 * 48600) + 2000
+
+
+def test_a_normal_merge_reply_is_never_flagged():
+    from rogmem.engine import _merge_reply_over_cap
+
+    old = "## 夜航\n\n夜航员把铜铃留在第三格。" * 8
+    draft = "## 夜航\n\n铜铃改挂到第五格。"
+    assert _merge_reply_over_cap(old, draft, old + "\n\n铜铃改挂到第五格。") is False
+    assert _merge_reply_over_cap(old, draft, old) is False
+
+
+def test_a_runaway_merge_falls_back_to_section_level_and_keeps_both_sides():
+    """命中上限时改走段级装配：旧页未交回的小节按字节保留，只按草稿改写，两边的事实都在。"""
+    from rogmem.engine import FULL_REWRITE_SLACK, _shape_merged_page
+
+    old = "## 夜航\n\n夜航员把铜铃留在第三格。\n\n## 外海\n\n航线改到雾港外侧。"
+    draft = "## 夜航\n\n铜铃改挂到第五格。"
+    page = _shape_merged_page(old, draft, keep_missing=True)
+    assert "铜铃改挂到第五格。" in page
+    assert "航线改到雾港外侧。" in page
+    assert len(page) <= len(old) + len(draft) + FULL_REWRITE_SLACK
 
 
 def test_a_pathological_page_is_folded_to_one_of_each_section():

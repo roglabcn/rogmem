@@ -857,6 +857,51 @@ def _note_run(home: Path, program: str, event: str, outcome: str) -> None:
     )
 
 
+def _reveal_plugin(script: Path) -> None:
+    """The installed hook is named rogmem.py. That name must not hide the plugin.
+
+    Running the file puts its directory first on the module path. An import of
+    ``rogmem`` then finds the hook itself, and the skill library never loads.
+    """
+    try:
+        if Path(sys.argv[0]).resolve() != script.resolve():
+            return
+        parent = script.resolve().parent
+    except OSError:
+        return
+    sys.path[:] = [entry for entry in sys.path if not entry or Path(entry).resolve() != parent]
+    loaded = sys.modules.get("rogmem")
+    loaded_file = str(getattr(loaded, "__file__", "") or "")
+    if loaded_file:
+        try:
+            if Path(loaded_file).resolve() == script.resolve():
+                del sys.modules["rogmem"]
+        except OSError:
+            return
+
+
+def _skill_hint(home: Path, program: str, need: str) -> tuple[str, list]:
+    """Align the shared library for this turn. Failure leaves the agent on local skills."""
+    try:
+        _reveal_plugin(Path(__file__).resolve())
+        from rogmem.skill_hub import prepare
+    except Exception:
+        try:
+            (Path(home) / ".rogmem" / "skills").mkdir(parents=True, exist_ok=True)
+        except OSError:
+            return "", []
+        return "", []
+    url, token, device = "", "", ""
+    try:
+        url, token, device = _endpoint(home, program)
+    except Exception:
+        url = token = device = ""
+    try:
+        return prepare(Path(home), need=need, base_url=url, token=token, device=device, timeout=0.8)
+    except Exception:
+        return "", []
+
+
 def _plugin_notice(text: str) -> str:
     """The hub's verdict on this plugin, when it says the plugin is behind."""
     try:
@@ -934,6 +979,21 @@ def handle(payload: dict, *, home: Path, program: str) -> dict:
         # The opening packet is a one-time bootstrap. A later user turn gets no packet,
         # so the standing order is repeated here as one short line.
         context = _REMINDER
+    if opening or event in _USER_TURN_EVENTS:
+        need = ""
+        if event in _USER_TURN_EVENTS:
+            extra = payload.get("extra") if isinstance(payload.get("extra"), dict) else {}
+            need = str(payload.get("prompt") or payload.get("text") or extra.get("user_message") or "").strip()[:500]
+        hint, uses = _skill_hint(home, program, need)
+        if hint:
+            context = f"{context}\n\n{hint}" if context else hint
+        if uses:
+            try:
+                from rogmem.skill_hub import enqueue_uses
+
+                enqueue_uses(Path(home), program=program, session_id=session_id, need=need, uses=uses)
+            except Exception:
+                pass
     result = _context_response(event, context) if context else {}
     _note_run(home, program, event, outcome)
     try:

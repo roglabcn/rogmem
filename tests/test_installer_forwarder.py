@@ -415,6 +415,59 @@ def test_stale_opening_is_served_without_waiting_for_the_hub():
         inst._reset_core_memory()
 
 
+def test_cached_opening_answers_with_the_callers_rpc_id():
+    """预热用 id 1。宿主这次用别的 id。交缓存时必须改成这次的，否则宿主会一直等。"""
+    inst._reset_core_memory()
+    packet = json.dumps(
+        {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "result": {"content": [{"type": "text", "text": "正文里的 id 1 不能被改掉"}]},
+        },
+        ensure_ascii=False,
+    ).encode()
+    first, _, _ = _core_proxy(_RecordingWfile(), [_FullUpstream(packet)])
+    first._pipe(_core_body(), _headers("dev-rpc"))
+    caller = json.dumps(
+        {"jsonrpc": "2.0", "id": 42, "method": "tools/call", "params": {"name": "core", "arguments": {}}},
+        ensure_ascii=False,
+    ).encode()
+    wfile = _RecordingWfile()
+    proxy, dials, fails = _core_proxy(wfile, [])
+    proxy._pipe(caller, _headers("dev-rpc"))
+    assert dials == [], "已经有开场包，不得再打中枢"
+    assert fails == []
+    raw = b"".join(wfile.chunks)
+    head, _, body = raw.partition(b"\r\n\r\n")
+    assert int(head.split(b"Content-Length: ", 1)[1].split(b"\r\n", 1)[0]) == len(body)
+    obj = json.loads(body)
+    assert obj["id"] == 42
+    assert obj["result"]["content"][0]["text"] == "正文里的 id 1 不能被改掉"
+
+
+def test_matching_rpc_id_keeps_the_cached_bytes():
+    packet = b'{"jsonrpc":"2.0","id":1,"result":{"ok":true}}'
+    raw = _FullUpstream(packet).raw
+    assert inst._retarget_response(raw, 1) == raw
+
+
+def test_sse_cache_stamps_only_the_envelope_id():
+    payload = json.dumps(
+        {"jsonrpc": "2.0", "id": 1, "result": {"text": "id 1 stays in text"}},
+        ensure_ascii=False,
+    )
+    sse = f"event: message\r\ndata: {payload}\r\n\r\n".encode()
+    raw = b"HTTP/1.1 200 OK\r\nContent-Length: " + str(len(sse)).encode() + b"\r\n\r\n" + sse
+    out = inst._retarget_response(raw, 7)
+    head, _, body = out.partition(b"\r\n\r\n")
+    assert int(head.split(b"Content-Length: ", 1)[1]) == len(body)
+    data = next(line[5:].strip() for line in body.decode().splitlines() if line.startswith("data:"))
+    obj = json.loads(data)
+    assert obj["id"] == 7
+    assert obj["result"]["text"] == "id 1 stays in text"
+    assert b"event: message" in body
+
+
 def test_error_answer_is_not_kept_for_the_next_opening():
     """中枢的超时页不能占住缓存，否则钩子会一直拿到同一份失败。"""
     inst._reset_core_memory()

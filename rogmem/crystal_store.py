@@ -20,7 +20,7 @@ import re
 import sqlite3
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
-from typing import Any, Literal, Protocol
+from typing import Any, Literal
 
 CRYSTAL_STATUSES = frozenset({"draft", "deferred", "active", "merged", "rejected"})
 LEGACY_STATUS_MAP = {"已合并": "merged"}
@@ -180,36 +180,6 @@ class ThinCrystal:
             "inferences": [item.to_dict() for item in self.inferences],
             "keys": dict(self.keys),
         }
-
-
-class CrystalStorePort(Protocol):
-    def get(self, crystal_id: str) -> ThinCrystal | None: ...
-    def put(self, crystal: ThinCrystal) -> ThinCrystal: ...
-    def apply_ops(
-        self,
-        crystal_id: str,
-        expected_revision: int,
-        ops: list[dict],
-        *,
-        holder: str,
-        commit: bool = True,
-    ) -> ThinCrystal: ...
-    def persist_unresolved(
-        self,
-        crystal_id: str,
-        unresolved: list[dict],
-        *,
-        holder: str | None = None,
-        commit: bool = True,
-    ) -> ThinCrystal: ...
-    def transition(
-        self,
-        crystal_id: str,
-        status: str,
-        *,
-        expected_revision: int | None = None,
-        extra: dict | None = None,
-    ) -> ThinCrystal: ...
 
 
 def utcnow() -> datetime:

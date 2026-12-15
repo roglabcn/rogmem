@@ -88,6 +88,26 @@ def _one_transposition(left: str, right: str) -> bool:
     return left[left_at] == right[right_at] and left[right_at] == right[left_at]
 
 
+def prepared_names_correspond(
+    first: str,
+    spoken_left: str,
+    second: str,
+    spoken_right: str,
+) -> bool:
+    """Same answer as ``names_correspond`` once both sides are already folded and spoken.
+
+    Opening a page by name asks this of every published label. The folding is a
+    property of the label, not of the question, so a caller may keep it.
+    """
+    if len(first) < 2 or len(second) < 2:
+        return False
+    if first == second:
+        return True
+    if spoken_left and spoken_right and spoken_left == spoken_right and len(spoken_left) >= 4:
+        return True
+    return _one_substitution(first, second) or _one_transposition(first, second)
+
+
 def names_correspond(left: str, right: str) -> bool:
     """True when two labels are the same name under the design's spelling rules."""
     first = name_key(left)
@@ -96,11 +116,7 @@ def names_correspond(left: str, right: str) -> bool:
         return False
     if first == second:
         return True
-    spoken_left = pinyin_key(left)
-    spoken_right = pinyin_key(right)
-    if spoken_left and spoken_right and spoken_left == spoken_right and len(spoken_left) >= 4:
-        return True
-    return _one_substitution(first, second) or _one_transposition(first, second)
+    return prepared_names_correspond(first, pinyin_key(left), second, pinyin_key(right))
 
 
 _LATIN_TOKEN = re.compile(r"[a-z0-9]+", re.I)

@@ -10,6 +10,10 @@ from datetime import datetime, timedelta
 
 from rogmem.temporal_periods import NO_TEMPORAL_CONSTRAINT, DateRange, NoTemporalConstraintSentinel
 
+# The same patterns are asked on every query. Compiling them again is the cost,
+# not the match. The process keeps the compiled form.
+_CHINESE_PERIOD_PATTERNS: dict[str, re.Pattern[str]] = {}
+
 # Normalize only Chinese temporal vocabulary before regex matching; keep the original query for dateparser fallback.
 _CHINESE_TEMPORAL_TRANSLATION = str.maketrans(
     "週禮個兩幾後這過來現倆內間號當數開時鐘鍾頭",
@@ -153,7 +157,11 @@ def extract_chinese_period(query: str, reference_date: datetime) -> DateRange | 
     def chinese_search(pattern: str) -> re.Match[str] | None:
         if not has_cjk_text:
             return None
-        for match in re.finditer(pattern, query):
+        compiled = _CHINESE_PERIOD_PATTERNS.get(pattern)
+        if compiled is None:
+            compiled = re.compile(pattern)
+            _CHINESE_PERIOD_PATTERNS[pattern] = compiled
+        for match in compiled.finditer(query):
             if has_chinese_temporal_context(match):
                 return match
         return None

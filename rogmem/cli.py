@@ -67,6 +67,25 @@ def build_parser() -> argparse.ArgumentParser:
     _add_home(plugin_update)
     plugin_update.add_argument("--keep-door", action="store_true", help="不重启本机门口进程")
 
+    skills = sub.add_parser("skills", help="本机技能库：一份目录，软链接进各个宿主，和中枢对齐")
+    skills_sub = skills.add_subparsers(dest="skills_command")
+    skills_ensure = skills_sub.add_parser("ensure", help="没有技能目录就建起来，并补上宿主软链接")
+    _add_home(skills_ensure)
+    skills_sync = skills_sub.add_parser("sync", help="和中枢对齐。中枢连不上就保持本机，接通后补齐")
+    _add_home(skills_sync)
+    skills_list = skills_sub.add_parser("list", help="列出本机技能")
+    _add_home(skills_list)
+    skills_query = skills_sub.add_parser("query", help="按这件事在本机技能里查找")
+    _add_home(skills_query)
+    skills_query.add_argument("need", help="这件事")
+    skills_save = skills_sub.add_parser("save", help="留下一项技能。已有同一件事就更新那一份")
+    _add_home(skills_save)
+    skills_save.add_argument("--name", default="", help="技能名字")
+    skills_save.add_argument("--position", default="", help="这件事的定位")
+    skills_save.add_argument("--body", default="", help="正文")
+    skills_save.add_argument("--file", default="", help="从文件读正文")
+    skills_save.add_argument("--update", default="", help="要更新的技能名字")
+
     history = sub.add_parser("history", help="历史会话预览 / 上传")
     history_sub = history.add_subparsers(dest="history_command")
     preview = history_sub.add_parser("preview", help="预览可导入条数；不上传")
@@ -352,6 +371,12 @@ def channel_main(args: argparse.Namespace) -> int:
     """Hold the local door open. The entrance may move; the hub identity does not."""
     inst = _installer()
     home = _home(args)
+    try:
+        from rogmem.skill_hub import startup
+
+        startup(home)
+    except Exception:
+        pass
     origin = str(getattr(args, "origin", "") or "").strip()
     hub = str(getattr(args, "hub", "") or "").strip() or os.environ.get("ROGMEM_HUB", "").strip()
     ticket_text = str(getattr(args, "ticket", "") or "").strip() or os.environ.get("ROGMEM_TICKET", "").strip()
@@ -517,6 +542,18 @@ def channel_main(args: argparse.Namespace) -> int:
                 _reexec_door()
             try:
                 drain_outbox(home)
+                try:
+                    from rogmem.skill_hub import reconcile_home
+
+                    reconcile_home(home, timeout=1.5, full=True)
+                except Exception:
+                    pass
+                try:
+                    from rogmem.skill_hub import flush_uses
+
+                    flush_uses(home, timeout=2.0)
+                except Exception:
+                    pass
                 try:
                     _note_presence(home)
                 except Exception:
@@ -1335,6 +1372,48 @@ def ingress_accept(args: argparse.Namespace) -> int:
     return _emit(out)
 
 
+def skills_main(args: argparse.Namespace) -> int:
+    """One library on this computer. The hub is consulted when it answers."""
+    from rogmem.skill_hub import credentials, ensure, list_skills, query, reconcile_home, save
+
+    home = _home(args)
+    action = args.skills_command
+    if action == "ensure":
+        result = ensure(home)
+        result["command"] = "skills.ensure"
+        return _emit(result)
+    if action == "list":
+        rows = [
+            {"id": item["id"], "position": item["position"], "rev": item["rev"], "base": item["base"]}
+            for item in list_skills(home)
+        ]
+        return _emit({"ok": True, "command": "skills.list", "skills": rows})
+    if action == "query":
+        rows = [
+            {"id": item["id"], "position": item["position"], "path": item["path"]}
+            for item in query(home, args.need)
+        ]
+        return _emit({"ok": True, "command": "skills.query", "skills": rows})
+    if action == "sync":
+        report = reconcile_home(home, timeout=5, full=True)
+        report["command"] = "skills.sync"
+        return _emit(report)
+    if action == "save":
+        body = args.body
+        if args.file:
+            body = Path(args.file).read_text(encoding="utf-8")
+        if not body.strip():
+            return _emit({"ok": False, "command": "skills.save", "error": "没有正文"})
+        _base, _token, device = credentials(home)
+        result = save(home, name=args.name, position=args.position, body=body, update=args.update, device=device)
+        result["command"] = "skills.save"
+        if result.get("ok"):
+            synced = reconcile_home(home, timeout=3, full=False, need=args.position or args.name)
+            result["cloud"] = synced.get("cloud") or "deferred"
+        return _emit(result)
+    return _emit({"ok": False, "command": "skills", "error": "未知子命令"})
+
+
 def main(argv: list[str] | None = None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
     if not argv:
@@ -1346,6 +1425,8 @@ def main(argv: list[str] | None = None) -> int:
         return channel_main(args)
     if command == "serve":
         return serve()
+    if command == "skills":
+        return skills_main(args)
     if command == "plugin":
         from rogmem import plugin_cli
 

@@ -364,6 +364,22 @@ def update(home: Path, door: str = DOOR, restart_door: bool = True) -> dict:
         plugin.remember_label(home, after)
     verify = written.get("verify") or {}
     done = bool(written.get("ok")) and (not latest_id or after_id == latest_id) and not verify.get("broken")
+    skills_note = ""
+    if done:
+        try:
+            from rogmem.skill_hub import ensure, reconcile_home
+
+            ensure(home)
+            report = reconcile_home(home, timeout=3, full=True)
+            skills_note = "技能库已对齐。" if report.get("cloud") == "synced" else "技能库仍用本机这份，接通后会补齐。"
+        except Exception:
+            skills_note = "技能库仍用本机这份，接通后会补齐。"
+        try:
+            from rogmem.skill_hub import flush_uses
+
+            flush_uses(home, timeout=3)
+        except Exception:
+            pass
     door_note = {
         "current": "本机门口已经是这一版。",
         "handed-over": "本机门口已换成新插件。",
@@ -389,7 +405,7 @@ def update(home: Path, door: str = DOOR, restart_door: bool = True) -> dict:
                 if before_id and before_id == after_id
                 else f"{plugin.NAME}已从 {before or '未知'} 更新到 {after}，"
             )
-            + f"本机 {len(written.get('programs') or [])} 个宿主的钩子都能跑。{door_note}"
+            + f"本机 {len(written.get('programs') or [])} 个宿主的钩子都能跑。{door_note}{skills_note}"
             if done
             else "更新没有完成：" + (written.get("text") or "钩子复核没过")
         ),

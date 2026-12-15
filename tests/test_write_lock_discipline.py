@@ -223,6 +223,31 @@ def test_a_read_count_never_fails_while_another_writer_holds_the_database(hub):
     assert _stored_calls("a1") == 2
 
 
+def test_a_read_count_does_not_wait_while_the_write_lock_is_held(hub):
+    _add_agent("a3")
+    held = threading.Event()
+    release = threading.Event()
+
+    def writer():
+        with engine.LOCK:
+            held.set()
+            assert release.wait(5)
+
+    thread = threading.Thread(target=writer)
+    thread.start()
+    assert held.wait(2)
+    try:
+        started = time.monotonic()
+        _in_thread(lambda: engine.note_memory_call("a3"))
+        assert time.monotonic() - started < 0.3
+        assert engine.pending_memory_calls("a3") == 1
+    finally:
+        release.set()
+        thread.join(5)
+    assert engine.flush_memory_calls(wait=1.0) is True
+    assert _stored_calls("a3") == 1
+
+
 def test_a_read_count_lands_at_once_when_the_database_is_free(hub):
     _add_agent("a2")
     engine.note_memory_call("a2")
