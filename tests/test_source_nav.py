@@ -192,7 +192,10 @@ def test_file_detail_is_the_text_and_the_crystals_that_cite_it():
     assert "产出结晶" not in original
     assert "# 标题" in original
     assert "<h1>文件资料</h1>" not in original
-    assert "class='page-head'><a href='/admin/sources?tab=file'>返回列表</a><button" in original
+    assert "data-rogmem-back" in original
+    assert "data-fallback='/admin/sources?tab=file'" in original
+    assert ">返回</button><button" in original
+    assert "返回列表" not in original
     cited = source_detail({**row, "_part": "crystals"}, [], None, "file")
     assert "南港书院" in cited
     assert "他在南港写编辑器。" in cited

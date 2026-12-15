@@ -269,14 +269,33 @@ def graph_lane(
     neighbours = _neighbours(con, seeds, hops=GRAPH_HOPS)
     if not neighbours:
         return [], 0
+    ranked_neighbours = sorted(
+        (
+            (math.tanh(edges * 0.5) * (0.7 ** (hop - 1)), cid)
+            for cid, (hop, edges) in neighbours.items()
+        ),
+        key=lambda item: (-item[0], item[1]),
+    )
+    # A page scores its activation plus a hair. A statement scores at most its
+    # activation, so it can only displace a page that is already inside the
+    # answer. Neighbours past that line cannot change the rows we return, and
+    # opening their bodies is what made one lookup read thousands of pages.
+    chosen: list[tuple[float, str, tuple[str, dict]]] = []
+    if budget > 0:
+        for activation, cid in ranked_neighbours:
+            page = _page_hit(con, cid, query)
+            if page is None:
+                continue
+            chosen.append((activation, cid, page))
+            if len(chosen) >= budget:
+                break
+    room_left = len(ranked_neighbours) > len(chosen)
+    marginal = chosen[-1][0] + 0.05 if chosen and room_left and len(chosen) >= budget else float("-inf")
     scored: list[tuple[float, str, dict]] = []
-    for cid, (hop, edges) in neighbours.items():
-        # tanh(edge_count * 0.5) mirrors Hindsight entity-link saturation;
-        # hop decay mirrors temporal/causal propagation decay spirit (0.7^hop).
-        activation = math.tanh(edges * 0.5) * (0.7 ** (hop - 1))
-        page = _page_hit(con, cid, query)
-        if page is not None:
-            scored.append((activation + 0.05, page[0], page[1]))
+    for activation, cid, page in chosen:
+        scored.append((activation + 0.05, page[0], page[1]))
+        if activation <= marginal:
+            continue
         for key, payload in _statement_hits(con, cid, query):
             # Prefer neighbours whose evidence still overlaps the residual query.
             overlap = _token_overlap(query, payload.get("text") or "")
@@ -289,7 +308,12 @@ def graph_lane(
             continue
         seen.add(key)
         out.append((key, payload))
-    return out[:budget], len(out)
+    # The unread tail cannot enter this answer. Count it so a trace still says
+    # the lane had more links than it returned.
+    reported = len(out)
+    if room_left:
+        reported = max(reported, len(ranked_neighbours))
+    return out[:budget], reported
 
 
 def temporal_lane(

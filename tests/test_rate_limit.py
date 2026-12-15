@@ -48,11 +48,7 @@ def test_http_enroll_and_admin_writes_return_429(tmp_path, monkeypatch):
         assert codes[:2] == [200, 200]
         assert codes[2] == 429
         rate_limit.reset()
-        from rogmem import auth, engine
-
-        engine.set_setting("admin_password", auth.hash_password("rate-limit-pass"))
-        engine.db().commit()
-        cookie = hub.login("rate-limit-pass")
+        cookie = hub.login()
         first = hub.req("POST", "/admin/api/settings/webhook", {"url": ""}, {"Cookie": cookie})
         second = hub.req("POST", "/admin/api/settings/webhook", {"url": ""}, {"Cookie": cookie})
         third = hub.req("POST", "/admin/api/settings/webhook", {"url": "http://169.254.169.254/"}, {"Cookie": cookie})

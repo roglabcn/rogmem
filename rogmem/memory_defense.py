@@ -101,17 +101,6 @@ def policy_from_json(blob: str | None) -> DefensePolicy:
     return parse_policy(data)
 
 
-def dump_policy(policy: DefensePolicy) -> str:
-    return json.dumps(
-        {
-            "enabled": policy.enabled,
-            "rules": [{"on": r.on, "action": r.action.value} for r in policy.rules],
-        },
-        ensure_ascii=False,
-        sort_keys=True,
-    )
-
-
 def _sensitive_hits(text: str) -> list[dict]:
     hits: list[dict] = []
     for start, end in _spans(text or ""):

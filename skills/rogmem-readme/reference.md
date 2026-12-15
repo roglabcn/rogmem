@@ -5,7 +5,7 @@
 | README 里的话 | 出处 |
 | --- | --- |
 | 首段产品定义，原句 | `rogmem/ui.py` 的 `about_page` |
-| GitHub、官网。不写个人邮箱和电话 | 同一函数里的关于页链接 |
+| 联系邮箱、GitHub、官网 | 同一函数里的关于页链接 |
 | 人物速写、工程速写、最近摘录的顺序 | `rogmem/app.py` 的 `guide` |
 | 默认 15000 字 | `rogmem/engine.py` 的 `CORE_BUDGET_DEFAULT`，基础设置页同一数字 |
 | 五类页 | `rogmem/pages_md.py` 的 `PAGE_TYPES` |
@@ -21,7 +21,7 @@
 | 镜像监听 18080，数据在 `/data`，扫描在 `/scan` | `Dockerfile` |
 | 管理台随这个端口打开，MCP 仍要钥匙 | `rogmem/app.py` 的 `_admin_ok` |
 | 本机 `channel` 转到 18780 | `rogmem/cli.py` |
-| 部署这台电脑可以克隆。中枢已经在跑之后，其他电脑用 `/host-bootstrap`，不克隆。历史要先 preview，用户明确同意后才 upload | `rogmem/onboard.py` 的 `host_client_instruction`，`installer/COLD_START.md`，`docs/install.md` |
+| 没有仓库的电脑从打开管理台时的入口安装本机命令。入口会变，身份不变，经本机 18780 接入，不克隆 GitHub | `rogmem/onboard.py` 的 `host_client_instruction`，`rogmem/app.py` 的 `/host-bootstrap`，`/healthz` 的 `hub` |
 | 本机 CLI 不另存记忆 | `rogmem/cli.py` 模块说明 |
 | Python 3.12 或更高 | `installer/rogmem_installer.py` |
 | MCP 工具表 | `rogmem/app.py` 里每个 `@mcp.tool()` |

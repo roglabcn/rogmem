@@ -299,3 +299,41 @@ def test_finishing_one_sketch_is_recorded_with_the_sketch(tmp_path, monkeypatch)
     again = asked[asked_before:]
     assert again and not any("甲在南港" in item for item in again)
     assert any("乙在北城" in item for item in again)
+
+
+def test_a_runaway_draft_page_is_not_a_usable_checkpoint():
+    """材料 3.6k 字却写出 87 万字的一页，是模型跑飞，不是这一页；不能拿它去并页。"""
+    from rogmem.engine import _checkpoint_usable, _stage_has_runaway_page
+
+    source = {"body": "甲" * 3617, "content_hash": "h"}
+    cache = {"source_hash": "h", "phase": "draft", "pages": [{"name": "记忆主人", "type": "人物", "body": "乙" * 869794}]}
+    assert _stage_has_runaway_page(source, cache) is True
+    assert _checkpoint_usable(source, cache) is False
+
+
+def test_a_normal_draft_page_is_still_a_usable_checkpoint():
+    from rogmem.engine import _checkpoint_usable, _stage_has_runaway_page
+
+    source = {"body": "甲" * 3617, "content_hash": "h"}
+    cache = {"source_hash": "h", "phase": "draft", "pages": [{"name": "甲页", "type": "人物", "body": "乙" * 5000}]}
+    assert _stage_has_runaway_page(source, cache) is False
+    assert _checkpoint_usable(source, cache) is True
+
+
+def test_a_long_material_may_write_a_long_page():
+    """材料和页都长，比例正常，不判跑飞。"""
+    from rogmem.engine import _checkpoint_usable, _stage_has_runaway_page
+
+    source = {"body": "甲" * 300_000, "content_hash": "h"}
+    cache = {"source_hash": "h", "phase": "draft", "pages": [{"name": "记忆主人", "type": "人物", "body": "乙" * 320_000}]}
+    assert _stage_has_runaway_page(source, cache) is False
+    assert _checkpoint_usable(source, cache) is True
+
+
+def test_a_big_page_over_a_tiny_material_still_needs_the_absolute_floor():
+    """材料很短时页也不大，没有到绝对下限，不算跑飞。"""
+    from rogmem.engine import _stage_has_runaway_page
+
+    source = {"body": "甲" * 100, "content_hash": "h"}
+    cache = {"source_hash": "h", "phase": "draft", "pages": [{"name": "甲页", "type": "概念", "body": "乙" * 50_000}]}
+    assert _stage_has_runaway_page(source, cache) is False

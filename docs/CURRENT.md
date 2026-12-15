@@ -13,6 +13,7 @@
 | 给外部代理的工具 | `rogmem/app.py` |
 | 合版、部署、发布 | `skills/rogmem-ship/SKILL.md`、`skills/zspace-release/SKILL.md` |
 | 对外介绍 | `README.md`。改它之前读 `skills/rogmem-readme/SKILL.md` |
+| 技能中枢 | `rogmem/skill_hub.py`、`rogmem/skill_store.py` |
 
 整合裁决这一步，程序仍会从 `docs/prompts/wiki-integrate-adjudicate-prompt-v1.md` 抽出 System prompt 段去调用。抽出来的是运行中的提示，不是一份还可以拿来改页面结构的设计说明。其中的槽位、固定模块已经过期。
 

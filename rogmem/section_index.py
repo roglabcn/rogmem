@@ -82,11 +82,6 @@ def tokens_to_terms(raw: str) -> set[str]:
     return set(str(raw or "").split())
 
 
-def section_terms(heading: str, block: str) -> set[str]:
-    """一段的粗口径词集（标题 + 正文摘要）。保留给外部/兼容用。"""
-    return terms(f"{heading}\n{block or ''}")
-
-
 def block_hash(block: str) -> str:
     return hashlib.sha1((block or "").encode("utf-8")).hexdigest()
 

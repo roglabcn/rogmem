@@ -19,6 +19,8 @@ from rogmem.progress import flow_states, processing_filters, stage_note as _stag
 from rogmem.version import product_version
 
 CHANNEL = contextvars.ContextVar("rogmem_channel", default=False)
+# The computer opening this page, already resolved from the request. Empty means unknown.
+VIEWER = contextvars.ContextVar("rogmem_viewer", default=("", ""))
 
 # 一项导航是一页。带孩子的项是一栏：顶栏亮哪一项、侧栏列哪些页，都由当前页的键推出来。
 CONSOLE = (
@@ -26,6 +28,7 @@ CONSOLE = (
     ("/admin/sources?tab=file", "文件资料", "file", ()),
     ("/admin/crystals", "结晶记忆", "crystals", ()),
     ("/admin/graph", "记忆星图", "graph", ()),
+    ("/admin/skills", "共享技能", "skills", ()),
     ("/admin/costs", "监控中心", "monitor", (
         ("/admin/costs", "成本明细", "costs"),
         ("/admin/settings/queue", "队列状态", "queue"),
@@ -1378,6 +1381,478 @@ def _nav_model_health() -> str:
     )
 
 
+def _plugin_nudge_title(gap: dict) -> str:
+    """People read the P- label. The digest stays in the host table tooltip."""
+    reported = str(gap.get("reported_label") or "") or "旧版本"
+    latest = str(gap.get("latest_label") or "")
+    if gap.get("status") == "incompatible":
+        return f"本机 rogmem 插件是 {reported}，已经不再兼容中枢的 {latest}"
+    return f"本机 rogmem 插件是 {reported}，中枢最新是 {latest}"
+
+
+def _nav_plugin_nudge() -> str:
+    """A small mark before the version, only when this computer's plugin is behind."""
+    viewer_id, viewer_name = VIEWER.get()
+    if not viewer_id and not viewer_name:
+        return ""
+    try:
+        from rogmem.engine import viewing_plugin_gap
+
+        gap = viewing_plugin_gap(viewer_id, viewer_name)
+    except Exception:
+        return ""
+    if not gap:
+        return ""
+    title = _plugin_nudge_title(gap)
+    return (
+        '<button type="button" id="nav-plugin-update" class="plugin-nudge" '
+        f'aria-label="本机插件需要更新" title="{esc(title)}"></button>'
+    )
+
+
+def _version_cluster() -> str:
+    version = f'<span class="ver">{esc(product_version())}</span>'
+    nudge = _nav_plugin_nudge()
+    if not nudge:
+        return version
+    return f'<span class="ver-slot">{nudge}{version}</span>'
+
+
+def _plugin_update_modal() -> str:
+    """The same dialog 宿主管理 opens with 「更新宿主插件」. One copy, every page."""
+    from rogmem.engine import HOST_PROGRAMS
+
+    supported = "、".join(HOST_PROGRAMS)
+    return f"""<div id="update-hosts-modal" class="modal" hidden>
+<div class="modal-card wide" role="dialog" aria-modal="true" aria-labelledby="update-hosts-title">
+<h2 id="update-hosts-title">更新宿主插件</h2>
+<p class="note">把下面这段贴给本机任意一个已安装的宿主。它会刷新本机客户端，并把本机所有已支持的宿主（{supported}）的全局规则和 hook 更新到最新。</p>
+<p class="note">不重新发钥匙，不改已有配置，也不动记忆数据。宿主端插件有新版本时执行一次即可。</p>
+<textarea id="update-hosts-prompt" readonly rows="12"></textarea>
+<p><button type="button" id="update-hosts-copy">复制提示</button> <button type="button" class="quiet" id="update-hosts-close">关闭</button></p>
+<p id="update-hosts-status" class="note"></p>
+</div></div>"""
+
+
+def _plugin_update_script() -> str:
+    """Open, copy, or dismiss the shared update dialog. Dismissing does not update."""
+    shown = ""
+    text = ""
+    try:
+        from rogmem.engine import current_plugin_label, hub_id
+        from rogmem.onboard import HUB_MARK, host_update_prompt
+        from rogmem.plugin import version as plugin_version
+
+        shown = current_plugin_label() or plugin_version()
+        text = host_update_prompt().replace(HUB_MARK, hub_id())
+    except Exception:
+        shown = ""
+        text = ""
+    bundle = json.dumps(shown)
+    template = json.dumps(text, ensure_ascii=False)
+    door = json.dumps(_LOCAL_INSTALLER)
+    return f"""<script id="plugin-update-script">
+(function () {{
+  var bundleRev = {bundle};
+  var updateTemplate = {template};
+  var updateModal = document.getElementById("update-hosts-modal");
+  if (!updateModal) return;
+  function markBundleSeen() {{
+    try {{ localStorage.setItem("rogmem-host-bundle-seen", String(bundleRev)); }} catch (err) {{}}
+  }}
+  // The banner is decided on the server from what each host reported, not from this browser.
+  var updatePrompt = document.getElementById("update-hosts-prompt");
+  var updateCopy = document.getElementById("update-hosts-copy");
+  var updateStatusEl = document.getElementById("update-hosts-status");
+  function fillUpdate() {{ return updateTemplate; }}
+  function openPluginUpdate() {{
+    if (updatePrompt) updatePrompt.value = fillUpdate();
+    updateModal.hidden = false;
+    if (updateCopy) updateCopy.textContent = "复制提示";
+    if (updateStatusEl) updateStatusEl.textContent = "贴给本机任意一个已安装的宿主。它会把本机所有已支持的宿主一起更新。";
+    markBundleSeen();
+  }}
+  var updateButton = document.getElementById("update-hosts");
+  var navButton = document.getElementById("nav-plugin-update");
+  if (updateButton) updateButton.onclick = openPluginUpdate;
+  if (navButton) navButton.onclick = openPluginUpdate;
+  var updateClose = document.getElementById("update-hosts-close");
+  if (updateClose) updateClose.onclick = function () {{ updateModal.hidden = true; }};
+  function nudgeTitle(gap) {{
+    var reported = (gap && gap.reported_label) || "旧版本";
+    var latest = (gap && gap.latest_label) || "";
+    if (gap && gap.status === "incompatible") {{
+      return "本机 rogmem 插件是 " + reported + "，已经不再兼容中枢的 " + latest;
+    }}
+    return "本机 rogmem 插件是 " + reported + "，中枢最新是 " + latest;
+  }}
+  function mountNavNudge(gap) {{
+    if (document.getElementById("nav-plugin-update")) return;
+    var ver = document.querySelector("header .ver");
+    if (!ver || !gap) return;
+    var slot = document.createElement("span");
+    slot.className = "ver-slot";
+    var btn = document.createElement("button");
+    btn.type = "button";
+    btn.id = "nav-plugin-update";
+    btn.className = "plugin-nudge";
+    btn.setAttribute("aria-label", "本机插件需要更新");
+    btn.title = nudgeTitle(gap);
+    btn.onclick = openPluginUpdate;
+    var parent = ver.parentNode;
+    if (!parent) return;
+    parent.insertBefore(slot, ver);
+    slot.appendChild(btn);
+    slot.appendChild(ver);
+  }}
+  // Server already named this computer when the door forwarded its identity.
+  // Otherwise only this browser's loopback door can prove which computer is viewing.
+  if (!navButton) {{
+    var door = {door};
+    var whoReq;
+    try {{
+      whoReq = new Request(door + "/client/whoami", {{
+        method: "GET",
+        mode: "cors",
+        credentials: "omit",
+        targetAddressSpace: "loopback",
+      }});
+    }} catch (err) {{
+      whoReq = door + "/client/whoami";
+    }}
+    fetch(whoReq)
+      .then(function (res) {{ return res.ok ? res.json() : null; }})
+      .then(function (who) {{
+        var plugin = who && who.plugin ? String(who.plugin) : "";
+        if (!plugin) return null;
+        return fetch("/admin/api/plugin-gap?plugin=" + encodeURIComponent(plugin), {{
+          method: "GET",
+          credentials: "same-origin",
+        }}).then(function (res) {{ return res.ok ? res.json() : null; }});
+      }})
+      .then(function (gap) {{
+        if (gap && gap.behind) mountNavNudge(gap);
+      }})
+      .catch(function () {{}});
+  }}
+  function fallbackCopy(value, done, statusEl) {{
+    var area = document.createElement("textarea");
+    area.value = value;
+    document.body.appendChild(area);
+    area.select();
+    try {{
+      document.execCommand("copy");
+      done();
+    }} catch (err) {{
+      if (statusEl) statusEl.textContent = "没有复制成功，请再试一次。";
+    }}
+    area.remove();
+  }}
+  if (updateCopy && updatePrompt) {{
+    updateCopy.onclick = function () {{
+      var value = updatePrompt.value || fillUpdate();
+      var done = function () {{ updateCopy.textContent = "已复制"; markBundleSeen(); }};
+      if (navigator.clipboard && navigator.clipboard.writeText) {{
+        navigator.clipboard.writeText(value).then(done).catch(function () {{ fallbackCopy(value, done, updateStatusEl); }});
+      }} else {{
+        fallbackCopy(value, done, updateStatusEl);
+      }}
+    }};
+  }}
+}})();
+</script>"""
+
+
+def _return_button(fallback: str, *, crystal: bool = False) -> str:
+    """页内返回。点下去和浏览器后退走同一条历史；没有可回的页时去 data-fallback。"""
+    ident = " id='crystal-search-back'" if crystal else ""
+    return (
+        f"<button type='button' class='quiet' data-rogmem-back{ident} "
+        f"data-fallback='{esc(fallback)}'>返回</button>"
+    )
+
+
+def _source_fallback(row: dict, origin: str) -> str:
+    """这条材料自己的列表。调用方没带来路时，按材料种类决定会话还是文件。"""
+    tab = str(origin or "").strip()
+    if tab not in {"file", "session"}:
+        tab = "file" if str(row.get("kind") or "") == "file" else "session"
+    return f"/admin/sources?tab={tab}"
+
+
+# 管理台每页都装这一份。结晶、会话、文件、队列、日志之间的跳转共用一条栈：
+# 同一篇里的页签不另记一站；返回先沿浏览器历史回上一站，没有上一站才去该页的列表。
+# 结晶和材料离开时记下滚动位置，退回这一站时放回原处。
+_RETURN_SCRIPT = r"""
+(function () {
+  var STACK = "rogmem-return-stack";
+  var ARMED = "rogmem-return-armed";
+  var RESET = "rogmem-return-reset";
+  var POS = "rogmem-return-pos";
+  var booted = false;
+
+  function parts(url) {
+    return new URL(url, location.origin);
+  }
+  function fullHere() {
+    return location.pathname + location.search + location.hash;
+  }
+  function placeKey(url) {
+    var u = parts(url);
+    var path = u.pathname.replace(/\/+$/, "") || "/";
+    var crystal = path.match(/^\/admin\/crystals\/([^/]+)$/);
+    if (crystal) return "crystal:" + decodeURIComponent(crystal[1]);
+    if (path === "/admin/crystals") return "crystal:";
+    var source = path.match(/^\/admin\/sources\/([^/]+)$/);
+    if (source) return "source:" + decodeURIComponent(source[1]);
+    return "url:" + path + u.search;
+  }
+  function samePlace(a, b) {
+    try {
+      var left = parts(a);
+      var right = parts(b);
+      return left.pathname.replace(/\/+$/, "") === right.pathname.replace(/\/+$/, "") && left.search === right.search;
+    } catch (e) { return false; }
+  }
+  function fallbackFor(url) {
+    var u = parts(url);
+    var path = u.pathname.replace(/\/+$/, "") || "/";
+    if (path === "/admin/crystals" || path.indexOf("/admin/crystals/") === 0) return "/admin/crystals";
+    if (path.indexOf("/admin/sources/") === 0) {
+      return u.searchParams.get("from") === "file" ? "/admin/sources?tab=file" : "/admin/sources?tab=session";
+    }
+    if (path === "/admin/sources") {
+      return "/admin/sources?tab=" + (u.searchParams.get("tab") === "file" ? "file" : "session");
+    }
+    if (path === "/admin/graph" || path === "/admin/skills" || path === "/admin/hosts" || path === "/admin/costs") return path;
+    if (path.indexOf("/admin/") === 0) return path;
+    return "/admin/crystals";
+  }
+  function hinted() {
+    var raw = "";
+    try { raw = new URLSearchParams(location.search).get("from") || ""; } catch (e) { return ""; }
+    if (!raw || raw.charAt(0) !== "/" || raw.indexOf("//") === 0 || raw.indexOf("\\") >= 0) return "";
+    try {
+      var next = parts(raw);
+      if (next.origin !== location.origin) return "";
+      var path = next.pathname;
+      if (path !== "/admin" && path.indexOf("/admin/") !== 0) return "";
+      if (path === "/admin/login") return "";
+      return next.pathname + next.search + next.hash;
+    } catch (e) { return ""; }
+  }
+  function read() {
+    try {
+      var raw = JSON.parse(sessionStorage.getItem(STACK) || "[]");
+      return Array.isArray(raw) ? raw : [];
+    } catch (e) { return []; }
+  }
+  function write(stack) {
+    try { sessionStorage.setItem(STACK, JSON.stringify(stack.slice(-40))); } catch (e) {}
+  }
+  function reading() {
+    var key = placeKey(location.href);
+    if (key.indexOf("crystal:") !== 0 && key.indexOf("source:") !== 0) return "";
+    return key;
+  }
+  function posMap() {
+    try {
+      var raw = JSON.parse(sessionStorage.getItem(POS) || "{}");
+      return raw && typeof raw === "object" && !Array.isArray(raw) ? raw : {};
+    } catch (e) { return {}; }
+  }
+  function boxes() {
+    return document.querySelectorAll(".wiki-article, .wiki-side, #file-preview-stage");
+  }
+  function remember() {
+    var key = reading();
+    if (!key) return;
+    var doc = document.scrollingElement || document.documentElement;
+    var nodes = boxes();
+    var tops = [];
+    var i;
+    for (i = 0; i < nodes.length; i++) tops.push(nodes[i].scrollTop || 0);
+    var map = posMap();
+    map[key] = { doc: doc ? (doc.scrollTop || 0) : 0, nodes: tops };
+    try { sessionStorage.setItem(POS, JSON.stringify(map)); } catch (e) {}
+  }
+  function recall() {
+    var key = reading();
+    if (!key) return;
+    var entry = posMap()[key];
+    if (!entry) return;
+    var doc = document.scrollingElement || document.documentElement;
+    if (doc) doc.scrollTop = entry.doc || 0;
+    var nodes = boxes();
+    var tops = entry.nodes || [];
+    var i;
+    for (i = 0; i < nodes.length && i < tops.length; i++) nodes[i].scrollTop = tops[i] || 0;
+  }
+  if (reading() && "scrollRestoration" in history) history.scrollRestoration = "manual";
+  function redirectIfSentinel() {
+    var state = history.state || {};
+    if (state.rogmemMark !== "fallback" || !state.fallback) return false;
+    if (samePlace(state.fallback, location.href)) return false;
+    try {
+      sessionStorage.setItem(RESET, "1");
+      sessionStorage.removeItem(ARMED);
+    } catch (e) {}
+    location.replace(state.fallback);
+    return true;
+  }
+  function sync(type) {
+    try {
+      if (sessionStorage.getItem(RESET) === "1") {
+        sessionStorage.removeItem(RESET);
+        write([fullHere()]);
+        return;
+      }
+    } catch (e) {}
+    var here = fullHere();
+    var key = placeKey(here);
+    var stack = read();
+    if (type === "back_forward") {
+      var idx = -1;
+      var i;
+      for (i = stack.length - 1; i >= 0; i--) {
+        if (placeKey(stack[i]) === key) { idx = i; break; }
+      }
+      if (idx >= 0) {
+        stack = stack.slice(0, idx + 1);
+        stack[idx] = here;
+      } else stack = [here];
+    } else if (type === "reload") {
+      if (stack.length && placeKey(stack[stack.length - 1]) === key) stack[stack.length - 1] = here;
+      else if (!stack.length) stack = [here];
+      else stack.push(here);
+    } else if (stack.length && placeKey(stack[stack.length - 1]) === key) {
+      stack[stack.length - 1] = here;
+    } else {
+      stack.push(here);
+    }
+    write(stack);
+  }
+  function armIfRoot(type) {
+    if (type !== "navigate") {
+      if (type === "back_forward" && history.state && history.state.rogmemMark === "page") {
+        try { sessionStorage.setItem(ARMED, placeKey(location.href)); } catch (e) {}
+      }
+      return;
+    }
+    var stack = read();
+    if (stack.length !== 1) {
+      try { sessionStorage.removeItem(ARMED); } catch (e) {}
+      return;
+    }
+    var key = placeKey(location.href);
+    try {
+      if (sessionStorage.getItem(ARMED) === key) return;
+    } catch (e) {}
+    if (history.state && history.state.rogmemMark === "page") {
+      try { sessionStorage.setItem(ARMED, key); } catch (e) {}
+      return;
+    }
+    var hint = hinted();
+    if (hint && !samePlace(hint, location.href)) return;
+    var button = document.querySelector("[data-rogmem-back]");
+    var fallback = (button && button.getAttribute("data-fallback")) || fallbackFor(location.href);
+    if (!fallback || samePlace(fallback, location.href)) return;
+    history.replaceState({ rogmemMark: "fallback", fallback: fallback }, "");
+    history.pushState({ rogmemMark: "page" }, "");
+    try { sessionStorage.setItem(ARMED, key); } catch (e) {}
+  }
+  function paint() {
+    var stack = read();
+    var here = placeKey(location.href);
+    var canHistory = stack.length > 1 && placeKey(stack[stack.length - 2]) !== here;
+    document.querySelectorAll("[data-rogmem-back]").forEach(function (button) {
+      var fallback = button.getAttribute("data-fallback") || fallbackFor(location.href);
+      var canList = fallback && !samePlace(fallback, location.href);
+      button.hidden = !(canHistory || canList);
+    });
+  }
+  function goBack(button) {
+    var stack = read();
+    var here = placeKey(location.href);
+    var fallback = button.getAttribute("data-fallback") || fallbackFor(location.href);
+    if (stack.length > 1 && placeKey(stack[stack.length - 2]) !== here) {
+      history.back();
+      return;
+    }
+    var hint = hinted();
+    if (hint && !samePlace(hint, location.href)) {
+      location.assign(hint);
+      return;
+    }
+    try {
+      if (sessionStorage.getItem(ARMED) === here && history.length > 1) {
+        history.back();
+        return;
+      }
+    } catch (e) {}
+    if (fallback && !samePlace(fallback, location.href)) {
+      try {
+        sessionStorage.setItem(RESET, "1");
+        sessionStorage.removeItem(ARMED);
+      } catch (err) {}
+      location.replace(fallback);
+    }
+  }
+  function boot(event) {
+    if (redirectIfSentinel()) return;
+    var persisted = !!(event && event.persisted);
+    if (booted && !persisted) return;
+    booted = true;
+    var type = "navigate";
+    if (persisted) type = "back_forward";
+    else {
+      var nav = performance.getEntriesByType && performance.getEntriesByType("navigation");
+      if (nav && nav[0] && nav[0].type) type = nav[0].type;
+    }
+    sync(type);
+    armIfRoot(type);
+    paint();
+    if (type === "back_forward") {
+      recall();
+      requestAnimationFrame(function () { requestAnimationFrame(recall); });
+    }
+  }
+  window.addEventListener("pageshow", boot);
+  window.addEventListener("pagehide", remember);
+  window.addEventListener("popstate", function () { redirectIfSentinel(); });
+  document.addEventListener("click", function (event) {
+    var back = event.target && event.target.closest ? event.target.closest("[data-rogmem-back]") : null;
+    if (back) {
+      remember();
+      event.preventDefault();
+      goBack(back);
+      return;
+    }
+    var link = event.target && event.target.closest ? event.target.closest("a[href]") : null;
+    if (!link || event.defaultPrevented) return;
+    if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey || event.button !== 0) return;
+    if (link.target && link.target !== "_self") return;
+    if (link.hasAttribute("download")) return;
+    var href = link.getAttribute("href") || "";
+    if (!href || href.charAt(0) === "#" || href.indexOf("javascript:") === 0) return;
+    var next;
+    try { next = parts(link.href); } catch (e) { return; }
+    if (next.origin !== location.origin) return;
+    if (next.pathname.indexOf("/admin") !== 0) return;
+    if (placeKey(next.href) !== placeKey(location.href)) {
+      remember();
+      return;
+    }
+    if (next.pathname === location.pathname && next.search === location.search) return;
+    remember();
+    event.preventDefault();
+    location.replace(next.pathname + next.search + next.hash);
+  }, true);
+  boot();
+})();
+"""
+
+
 def page(title: str, active: str, body: str, sub: str = "", reader: bool = False) -> str:
     section, child = _locate(sub or active)
     if section is None:
@@ -1627,6 +2102,15 @@ header nav .nav-sub a:hover,
 header nav .nav-sub a:focus-visible {{ background: var(--surface-hover); color: var(--text-primary); text-decoration: none; }}
 header nav .nav-sub a.on {{ background: var(--surface-selected); color: var(--text-primary); font-weight: 400; }}
 header .ver {{ margin-left: auto; color: var(--text-muted); font-size: 12px; font-weight: 400; letter-spacing: 0; white-space: nowrap; }}
+header .ver-slot {{ margin-left: auto; display: inline-flex; align-items: center; gap: 6px; min-width: 0; flex: none; }}
+header .ver-slot .ver {{ margin-left: 0; }}
+header .plugin-nudge {{
+  position: relative; flex: none; box-sizing: border-box;
+  width: 10px; height: 10px; min-height: 10px; padding: 0;
+  border: 0; border-radius: 50%; cursor: pointer;
+  background: var(--status-icon-warning);
+}}
+header .plugin-nudge::after {{ content: ""; position: absolute; inset: -8px; border-radius: 50%; }}
 header .model-health {{
   position: relative; flex: none; box-sizing: border-box;
   width: 10px; height: 10px; min-height: 10px;
@@ -1657,6 +2141,7 @@ main.reader .content {{ height: 100%; min-height: 0; display: flex; flex-directi
 .reader-sheet {{ display: flex; flex-direction: column; flex: 1; min-height: 0; }}
 .entry-head {{ flex: none; }}
 .entry-head h1 {{ display: flex; align-items: center; gap: 8px; margin: 0; }}
+button[data-rogmem-back] {{ flex: none; min-height: 28px; padding: 2px 10px; font-size: 13px; }}
 .entry-head > .meta {{ display: flex; align-items: baseline; justify-content: space-between; flex-wrap: wrap; gap: 4px 16px; margin: 4px 0 16px; }}
 .entry-head > .meta .kind {{ color: var(--text-muted); font-size: 14px; line-height: 1.5; font-weight: 400; }}
 .entry-head .freshness {{ font-size: 12px; line-height: 1.4; font-weight: 400; display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 4px 14px; margin-left: auto; color: color-mix(in srgb, var(--text-muted) 70%, transparent); }}
@@ -1948,6 +2433,41 @@ table {{ width: 100%; border-collapse: separate; border-spacing: 0; background: 
 .fresh[hidden] {{ display: none; }}
 table.sources {{ width: max-content; min-width: 100%; }}
 table.sources th.fit, table.sources td.fit {{ white-space: nowrap; }}
+.table-scroll:has(table.skills) {{ overflow-x: auto; max-width: 100%; }}
+table.sources.skills {{ width: 100%; max-width: 100%; min-width: 48rem; table-layout: fixed; }}
+table.sources.skills col.pick {{ width: 4%; }}
+table.sources.skills col.skill {{ width: 11%; }}
+table.sources.skills col.brief {{ width: 22%; }}
+table.sources.skills col.rev {{ width: 8%; }}
+table.sources.skills col.device {{ width: 11%; }}
+table.sources.skills col.when {{ width: 12%; }}
+table.sources.skills col.count {{ width: 14%; }}
+table.sources.skills col.latest {{ width: 11%; }}
+table.sources.skills col.on {{ width: 7%; }}
+table.sources.skills td.count .by-host {{ color: var(--text-secondary); font-size: 12px; }}
+table.sources.skills td.pick, table.sources.skills th.pick {{ text-align: center; }}
+table.sources.skills .skill-switch {{ display: flex; margin: 0; max-width: none; justify-content: center; }}
+form.skill-bar input[type="search"] {{ width: 14em; max-width: 40vw; }}
+form.skill-bar .skill-now {{ color: var(--text-muted); white-space: nowrap; }}
+form.skill-bar .skill-total {{ margin-left: auto; color: var(--text-secondary); white-space: nowrap; }}
+table.sources.skills th,
+table.sources.skills td,
+table.sources.skills td.brief {{ min-width: 0; white-space: normal; overflow-wrap: anywhere; }}
+table.sources.skills th a.sort {{
+  display: inline-flex;
+  align-items: baseline;
+  gap: 0.3em;
+  margin: -12px;
+  padding: 12px;
+  color: inherit;
+  font: inherit;
+  text-decoration: none;
+}}
+table.sources.skills th a.sort:hover,
+table.sources.skills th[aria-sort="ascending"] a.sort,
+table.sources.skills th[aria-sort="descending"] a.sort {{ color: var(--text-primary); }}
+table.sources.skills th a.sort:focus-visible {{ outline: 2px solid var(--focus-color); outline-offset: 2px; border-radius: 4px; }}
+table.sources.skills th a.sort .dir {{ font-size: 11px; line-height: 1; }}
 table.sources th.name, table.sources td.name {{ min-width: 10em; max-width: 18em; }}
 table.sources th.note, table.sources td.note {{ min-width: 14em; max-width: 28em; }}
 table.sources th.num, table.sources td.num {{ text-align: right; font-variant-numeric: tabular-nums; }}
@@ -2641,7 +3161,7 @@ html.nav-drawer-open, html.nav-drawer-open body {{ overflow: hidden; }}
 </style></head><body class="{body_class}">
 <div id="rogmem-progress" aria-hidden="true"><span class="bar"></span></div>
 {channel_bar()}
-<header><a class="brand" href="/admin/crystals" aria-label="ROGMEM">{BRAND_LOCKUP_SVG}</a><nav>{links}</nav><span class="ver">{esc(product_version())}</span>{_nav_model_health()}{audio_button()}<button type="button" id="nav-toggle" class="nav-toggle" aria-label="打开导航" aria-expanded="false" aria-controls="nav-drawer" hidden><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><line x1="4" y1="7" x2="20" y2="7"/><line x1="4" y1="12" x2="20" y2="12"/><line x1="4" y1="17" x2="20" y2="17"/></svg></button></header>
+<header><a class="brand" href="/admin/crystals" aria-label="ROGMEM">{BRAND_LOCKUP_SVG}</a><nav>{links}</nav>{_version_cluster()}{_nav_model_health()}{audio_button()}<button type="button" id="nav-toggle" class="nav-toggle" aria-label="打开导航" aria-expanded="false" aria-controls="nav-drawer" hidden><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><line x1="4" y1="7" x2="20" y2="7"/><line x1="4" y1="12" x2="20" y2="12"/><line x1="4" y1="17" x2="20" y2="17"/></svg></button></header>
 <main class="{'reader' if reader else ''}">{side}<div class="content">{body}</div></main>
 <dialog id="nav-drawer" class="nav-drawer" aria-label="主导航">
 <div class="nav-drawer-head"><span>导航</span><button type="button" class="nav-close" aria-label="关闭导航"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><line x1="6" y1="6" x2="18" y2="18"/><line x1="18" y1="6" x2="6" y2="18"/></svg></button></div>
@@ -2655,6 +3175,7 @@ html.nav-drawer-open, html.nav-drawer-open body {{ overflow: hidden; }}
 <button type="button" class="quiet" id="confirm-delete-no">取消</button>
 </p>
 </div></div>
+{_plugin_update_modal()}
 <script>
 (function () {{
   function paintTheme() {{
@@ -2848,6 +3369,7 @@ window.RogmemLoad = (function () {{
   else armEnter();
   return {{ start: start, done: done, list: list }};
 }})();
+{_RETURN_SCRIPT}
 async function post(url, body, thenUrl) {{
   if (window.RogmemLoad) RogmemLoad.start();
   const response = await fetch(url, {{method:'POST', headers:{{'Content-Type':'application/json'}}, body: JSON.stringify(body || {{}})}});
@@ -3100,6 +3622,7 @@ function formatSourceClocks(root) {{
 }}
 formatSourceClocks(document);
 </script>
+{_plugin_update_script()}
 {audio_layer()}
 </body></html>"""
 
@@ -4539,7 +5062,10 @@ document.addEventListener('click', function (event) {
         page_size=size,
     )
     fresh = _fresh_hint(tab, params, rows, total, page_no, chosen_status)
-    return page(title, tab, f"{form}{fresh}{table}{pager_html}")
+    pinned = ""
+    if tab != "file" and (session or turn):
+        pinned = f"<div class='page-head'>{_return_button('/admin/sources?tab=session')}</div>"
+    return page(title, tab, f"{pinned}{form}{fresh}{table}{pager_html}")
 
 
 def _filled(value) -> str:
@@ -4670,7 +5196,7 @@ def source_detail(row: dict, statements: list[dict], mate: dict | None, origin: 
         tabs.append(piece("preview", "文件预览"))
     tabs.append(piece("crystals", "关联结晶"))
     section_tabs = "".join(tabs)
-    body = f"""<div class='page-head'><a href='/admin/sources?tab={esc(origin)}'>返回列表</a><button type='button' onclick='post("/admin/api/sources/{esc(row['id'])}/retry")'>重试</button></div>
+    body = f"""<div class='page-head'>{_return_button(_source_fallback(row, origin))}<button type='button' onclick='post("/admin/api/sources/{esc(row['id'])}/retry")'>重试</button></div>
 {_source_cost_banner(row)}
 <div class='panel'>
 {_meta_table(pairs)}
@@ -4735,7 +5261,6 @@ _NAV_SEARCH_SCRIPT = """<script>
   var main = document.querySelector(".wiki-main");
   var article = main ? main.querySelector(".wiki-article") : null;
   var results = document.getElementById("crystal-search-results");
-  var back = document.getElementById("crystal-search-back");
   if (!head || !find || !input || !article || !results) return;
   var params = new URLSearchParams(location.search);
   function here() {
@@ -4781,7 +5306,6 @@ _NAV_SEARCH_SCRIPT = """<script>
     } catch (e) { return false; }
   }
   function render(items) {
-    if (back) back.hidden = true;
     results.hidden = false;
     results.replaceChildren();
     if (!items || !items.length) {
@@ -4852,32 +5376,15 @@ _NAV_SEARCH_SCRIPT = """<script>
     hideResults();
     closeFind();
     input.value = "";
-    if (back) back.hidden = true;
     if (returnTo && !samePlace(returnTo)) location.href = returnTo;
   }
   if (cancelBtn) cancelBtn.addEventListener("click", leave);
-  if (back) back.addEventListener("click", function () {
-    var state = read();
-    openFind();
-    if (state && state.q) input.value = state.q;
-    if (state && state.items) {
-      state.view = "results";
-      write(state);
-      render(state.items);
-      return;
-    }
-    run(input.value);
-  });
   var initial = (params.get("q") || "").trim();
   if (initial) {
     input.value = initial;
     openFind();
     var state = read();
-    if (state && state.q === initial && state.view === "results" && state.items) {
-      render(state.items);
-    } else if (back) {
-      back.hidden = false;
-    }
+    if (state && state.q === initial && state.view === "results" && state.items) render(state.items);
   }
   }
   if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", boot);
@@ -4991,7 +5498,7 @@ def _entry_head(detail: dict, lock: str) -> str:
     )
     return (
         f"<div class='entry-head'><h1>"
-        f"<button type='button' class='quiet' id='crystal-search-back' hidden>返回</button>"
+        f"{_return_button('/admin/crystals', crystal=True)}"
         f"{esc(detail['name'])}{lock}</h1>"
         f"<p class='meta'><span class='kind'>{kind}</span>{freshness}</p></div>"
     )
@@ -5312,24 +5819,9 @@ async function saveMarkdown(form) {{
     alert((await response.text()) || '没有完成');
     return;
   }}
-  location = '{cancel_href}';
+  location.replace('{cancel_href}');
 }}
 </script>"""
-
-
-def _one_sentence(text: str) -> str:
-    compact = " ".join(str(text or "").split())
-    if not compact:
-        return "尚无来源"
-    if len(compact) <= 180:
-        return compact
-    count = 0
-    for index, char in enumerate(compact):
-        if char in "。！？!?":
-            count += 1
-            if count == 2:
-                return compact[: index + 1]
-    return compact[:180]
 
 
 def _toc_group(label: str, label_id: str, inner: str) -> str:
@@ -5844,19 +6336,6 @@ def _marked_body(row: dict, statements: list[dict]) -> str:
     return f"<pre class='src-body'>{esc(pre)}<mark id='cite-{esc(cite)}'>{esc(quote)}</mark>{esc(post)}</pre>" + note
 
 
-def _origin_links_html(item: dict) -> str:
-    bits = []
-    session_href = item.get("session_href") or ""
-    source_href = item.get("source_href") or ""
-    if session_href:
-        bits.append(f"<a href='{esc(session_href)}'>会话</a>")
-    if source_href:
-        bits.append(f"<a href='{esc(source_href)}'>原文</a>")
-    if not bits:
-        return ""
-    return " " + " ".join(bits)
-
-
 def _session_cell(row: dict) -> str:
     origin = row.get("_origin") or {}
     session_id = origin.get("session_id") or row.get("session_id") or ""
@@ -5975,43 +6454,6 @@ _HOST_FLEET_SCRIPT = r"""
           navigator.clipboard.writeText(text).then(done).catch(function () { fallbackCopy(text, done); });
         } else {
           fallbackCopy(text, done);
-        }
-      };
-    }
-  }
-  var bundleRev = __HOST_BUNDLE_REV__;
-  var updateTemplate = __UPDATE_TEMPLATE__;
-  var updateNote = document.getElementById("update-hosts-note");
-  var updateButton = document.getElementById("update-hosts");
-  var updateModal = document.getElementById("update-hosts-modal");
-  function bundleSeen() {
-    try { return localStorage.getItem("rogmem-host-bundle-seen") || ""; } catch (err) { return ""; }
-  }
-  function markBundleSeen() {
-    try { localStorage.setItem("rogmem-host-bundle-seen", String(bundleRev)); } catch (err) {}
-  }
-  // The banner is decided on the server from what each host reported, not from this browser.
-  if (updateButton && updateModal) {
-    document.getElementById("update-hosts-close").onclick = function () { updateModal.hidden = true; };
-    var updatePrompt = document.getElementById("update-hosts-prompt");
-    var updateCopy = document.getElementById("update-hosts-copy");
-    var updateStatusEl = document.getElementById("update-hosts-status");
-    function fillUpdate() { return updateTemplate; }
-    updateButton.onclick = function () {
-      if (updatePrompt) updatePrompt.value = fillUpdate();
-      updateModal.hidden = false;
-      if (updateCopy) updateCopy.textContent = "复制提示";
-      if (updateStatusEl) updateStatusEl.textContent = "贴给本机任意一个已安装的宿主。它会把本机所有已支持的宿主一起更新。";
-      markBundleSeen();
-    };
-    if (updateCopy && updatePrompt) {
-      updateCopy.onclick = function () {
-        var text = updatePrompt.value || fillUpdate();
-        var done = function () { updateCopy.textContent = "已复制"; markBundleSeen(); };
-        if (navigator.clipboard && navigator.clipboard.writeText) {
-          navigator.clipboard.writeText(text).then(done).catch(function () { fallbackCopy(text, done, updateStatusEl); });
-        } else {
-          fallbackCopy(text, done, updateStatusEl);
         }
       };
     }
@@ -6359,13 +6801,13 @@ _HOST_COLUMNS = (
 _HOST_TIPS = {
     "插件版本": "这台电脑上这个宿主最近一次调用时报上来的 rogmem 插件版本，形如 P-V1-打包时间-DEV（钩子、规则、Hermes 记忆、本机门口是同一个版本）。打包时间是插件内容最后一次变化的那次发版；只改服务器不改插件时，插件版本不变。和中枢不一致就是落后，点「更新宿主插件」把提示贴给那台电脑上的任意宿主。「未上报」是旧插件，或钩子在那台电脑上没跑起来。",
     "设备名": "按设备名筛选各台电脑上的宿主。列表里设备名写在智能体名中。当前电脑上的宿主，智能体名后面会标（本机），只用于显示，不会写进设备名。认不出当前电脑时，仍然全部列出，只是不加这个标识。",
-    "接入状态": "未安装、已发现未接入、待确认、待授权、已接入；已经在列表里的显示待放行、待领取、启用或停用。确认之前不会写入。没领到密钥不算连上。申请授权后，在这一行通过授权。",
+    "接入状态": "未安装、已发现未接入、待确认、待授权、已接入；已经在列表里的显示待放行、待领取、启用或停用。确认之前不会写入。没领到密钥不算连上。申请授权后，在这一行通过或拒绝。拒绝只作废这一次，以后再来还会出现。",
     "接入时间": "接入时间是该智能体第一次领取授权的时间。更早启用、当时没单独记下的，先显示申请时间。",
     "最近活跃": "最近一次带着授权和记忆中枢通信的时间。",
     "累计录入会话数": "累计录入会话数把该智能体的输入和输出各算 1 条，从已有记录累加；文件和宿主记忆不算。",
     "累计调用次数": "累计调用次数只计成功读取记忆的次数：核心记忆、检索、读章节、读原文，用来看它对记忆的依赖。提交会话和内部萃取不计。",
     "待导入会话数": "这台电脑上已经扫到、还没有进入记忆中枢的历史会话条数，输入和输出各算 1 条。用本机扫到的「原始行数」减去已经核销的「原始行数」：最近一次完成的导入作业里，新增入库、判重已在库、确认无法导入的都算核销，因此同一条原文在历史里出现两次也不会被永远算成待导入。没有完成过作业时退回按会话身份对账（已在库含判重、跳过条都是终态）。结果小于 0 时显示 0；还没扫到时显示 —。页面开着时会向本机通道重新要这个数。",
-    "操作": "用来通过授权、停止授权，或让已经启用的宿主导入历史。启用中可以停止授权，停用后再通过仍用原来的密钥。待放行点通过授权后等待领取，没领到密钥不算连上。",
+    "操作": "用来通过授权、拒绝授权、停止授权，或让已经启用的宿主导入历史。还没领到钥匙的可以拒绝，先确认，取消则不拒绝。拒绝只作废这一次申请，这一行不再列出。以后再来申请还会出现，可以再通过。启用中可以停止授权，停用后再通过仍用原来的密钥。已经领过钥匙的不能拒绝，只能停用。",
 }
 
 
@@ -6490,27 +6932,42 @@ def _status_cell(value: str, detail: str = "") -> str:
     return f"<td>{_tip(text, detail)}</td>"
 
 
+def _host_label(row: dict) -> str:
+    who = str(row.get("agent_name") or "").strip()
+    if not who:
+        who = " · ".join(
+            part
+            for part in (
+                str(row.get("device_base") or row.get("device_name") or "").strip(),
+                str(row.get("program") or "").strip(),
+            )
+            if part
+        )
+    return f"「{who}」" if who else "这一行"
+
+
+def _reject_button(row: dict) -> str:
+    return confirm_button(
+        f"确定拒绝{_host_label(row)}的授权？只拒绝这一次申请，这一行会从列表去掉。以后这个宿主再来申请，还会出现在列表里，可以再通过。",
+        f"/admin/api/agents/{row.get('id') or ''}/reject",
+        label="拒绝授权",
+        confirm="确认拒绝",
+        quiet=True,
+    )
+
+
 def _host_operation(row: dict) -> str:
     status = row.get("status") or ""
     agent_id = str(row.get("id") or "")
     if status == "待放行":
         code = esc(row.get("code") or "")
         code_html = f"<span class='muted'>核对码 {code}</span> " if code else ""
-        return code_html + f"<button type='button' onclick='post(\"/admin/api/agents/{esc(agent_id)}/approve\")'>通过授权</button>"
+        approve = f"<button type='button' onclick='post(\"/admin/api/agents/{esc(agent_id)}/approve\")'>通过授权</button>"
+        return code_html + f"<span class='host-actions'>{approve}{_reject_button(row)}</span>"
     if status == "停用":
         return f"<button type='button' onclick='post(\"/admin/api/agents/{esc(agent_id)}/enable\")'>通过授权</button>"
     if status == "启用":
-        who = str(row.get("agent_name") or "").strip()
-        if not who:
-            who = " · ".join(
-                part
-                for part in (
-                    str(row.get("device_base") or row.get("device_name") or "").strip(),
-                    str(row.get("program") or "").strip(),
-                )
-                if part
-            )
-        target = f"「{who}」" if who else "这一行"
+        target = _host_label(row)
         program = esc(row.get("program") or "")
         import_btn = (
             f"<button type='button' class='quiet host-import-job' "
@@ -6527,8 +6984,338 @@ def _host_operation(row: dict) -> str:
         )
         return f"<span class='host-actions'>{import_btn}{disable_btn}</span>"
     if status == "待领取":
-        return "<span class='muted'>等待领取</span>"
+        return f"<span class='host-actions'><span class='muted'>等待领取</span>{_reject_button(row)}</span>"
     return "—"
+
+
+def _parse_instant(value) -> datetime | None:
+    text = "" if value is None else str(value).strip()
+    if not text:
+        return None
+    try:
+        parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed
+
+
+def _beijing_clock(value) -> tuple[str, str]:
+    """Minute and second text in Asia/Shanghai. The stored instant stays in the datetime attribute."""
+    parsed = _parse_instant(value)
+    if parsed is None:
+        return "", ""
+    try:
+        from zoneinfo import ZoneInfo
+
+        local = parsed.astimezone(ZoneInfo("Asia/Shanghai"))
+    except Exception:
+        local = parsed.astimezone(timezone(timedelta(hours=8)))
+    return local.strftime("%Y-%m-%d %H:%M"), local.strftime("%Y-%m-%d %H:%M:%S")
+
+
+def _usage_host_name(item: dict) -> str:
+    name = str(item.get("host_name") or "").strip()
+    if name:
+        return name
+    device_raw = str(item.get("device_name") or "").strip()
+    program = str(item.get("program") or "").strip()
+    if not device_raw and not program:
+        return ""
+    device = display_device_name(device_raw)
+    return f"{device} · {program}" if program else device
+
+
+def _usage_cells(usage: dict | None) -> tuple[str, str]:
+    total = int((usage or {}).get("total") or 0)
+    if total <= 0:
+        return "<td class='count'></td>", "<td class='fit latest'></td>"
+    hosts = list((usage or {}).get("hosts") or [])
+    visible = hosts[:4]
+    lines = [f"<div class='total'>{total}</div>"]
+    for host in visible:
+        _minute, second = _beijing_clock(host.get("called_at"))
+        device = display_device_name(host.get("device_name"))
+        title = " ".join(part for part in (device, second) if part)
+        lines.append(
+            f"<div class='by-host' title='{esc(title)}'>{esc(_usage_host_name(host))} {int(host.get('count') or 0)}</div>"
+        )
+    extra = ""
+    if len(hosts) > 4:
+        parts = []
+        for host in hosts[4:]:
+            _minute, second = _beijing_clock(host.get("called_at"))
+            device = display_device_name(host.get("device_name"))
+            parts.append(
+                " ".join(
+                    part
+                    for part in (
+                        _usage_host_name(host),
+                        str(int(host.get("count") or 0)),
+                        device,
+                        second,
+                    )
+                    if part
+                )
+            )
+        extra = f" title='{esc('；'.join(parts))}'"
+    count_cell = f"<td class='count'{extra}>{''.join(lines)}</td>"
+    latest = (usage or {}).get("latest") or {}
+    minute, second = _beijing_clock(latest.get("called_at"))
+    if not minute and not _usage_host_name(latest):
+        return count_cell, "<td class='fit latest'></td>"
+    latest_cell = (
+        "<td class='fit latest'>"
+        f"<div>{esc(_usage_host_name(latest))}</div>"
+        f"<time datetime='{esc(latest.get('called_at') or '')}' title='{esc(second)}'>{esc(minute)}</time>"
+        "</td>"
+    )
+    return count_cell, latest_cell
+
+
+_SKILL_SORTS = ("name", "calls", "updated", "called")
+
+
+def _skill_sort_state(sort: str, order: str) -> tuple[str, str]:
+    """Choosing a column starts ascending. An unknown column stays on the name."""
+    field = str(sort or "").strip().lower()
+    if field not in _SKILL_SORTS:
+        return "name", "asc"
+    direction = str(order or "").strip().lower()
+    if direction not in {"asc", "desc"}:
+        return field, "asc"
+    return field, direction
+
+
+def _skill_name_key(row: dict) -> str:
+    return str(row.get("id") or "").casefold()
+
+
+def _call_total(row: dict) -> int:
+    try:
+        return int((row.get("usage") or {}).get("total") or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def _time_parts(instant: datetime, descending: bool) -> tuple[int, ...]:
+    utc = instant.astimezone(timezone.utc)
+    parts = (utc.year, utc.month, utc.day, utc.hour, utc.minute, utc.second, utc.microsecond)
+    if descending:
+        return tuple(-part for part in parts)
+    return parts
+
+
+def _sort_skill_rows(rows: list[dict], field: str, direction: str) -> list[dict]:
+    """Order the catalog. A missing time stays after every row that has one.
+
+    Ties keep the skill name ascending, so flipping a column does not reshuffle equals.
+    """
+    descending = direction == "desc"
+    items = list(rows)
+    if field == "name":
+        items.sort(key=_skill_name_key, reverse=descending)
+        return items
+
+    def key(row: dict):
+        tie = _skill_name_key(row)
+        if field == "calls":
+            total = _call_total(row)
+            return (-total if descending else total, tie)
+        if field == "updated":
+            instant = _parse_instant(row.get("updated_at"))
+        else:
+            latest = ((row.get("usage") or {}).get("latest") or {})
+            instant = _parse_instant(latest.get("called_at"))
+        if instant is None:
+            return (1, (0, 0, 0, 0, 0, 0, 0), tie)
+        return (0, _time_parts(instant, descending), tie)
+
+    items.sort(key=key)
+    return items
+
+
+def _skill_focus(q: str, status: str) -> tuple[str, str, bool]:
+    text = str(q or "").strip()
+    chosen = str(status or "").strip()
+    if chosen not in {"启用", "停用"}:
+        chosen = ""
+    return text, chosen, bool(text or chosen)
+
+
+def _skill_on(row: dict) -> bool:
+    if "enabled" not in row or row.get("enabled") is None:
+        return True
+    return bool(row.get("enabled"))
+
+
+def _skill_visible(row: dict, q: str, status: str) -> bool:
+    on = _skill_on(row)
+    if status == "启用" and not on:
+        return False
+    if status == "停用" and on:
+        return False
+    if not q:
+        return True
+    needle = q.casefold()
+    name = str(row.get("id") or "").casefold()
+    brief = str(row.get("position") or "").casefold()
+    return needle in name or needle in brief
+
+
+def _skill_href(field: str, nxt: str, q: str, status: str) -> str:
+    pairs = []
+    if q:
+        pairs.append(("q", q))
+    if status:
+        pairs.append(("status", status))
+    pairs.extend((("sort", field), ("order", nxt)))
+    return "/admin/skills?" + urlencode(pairs)
+
+
+def _skill_sort_th(label: str, field: str, active: str, direction: str, klass: str, q: str, status: str) -> str:
+    if field == active:
+        nxt = "desc" if direction == "asc" else "asc"
+        aria = "ascending" if direction == "asc" else "descending"
+        title = "改为降序" if direction == "asc" else "改为升序"
+        mark = "↑" if direction == "asc" else "↓"
+    else:
+        nxt = "asc"
+        aria = "none"
+        title = "按升序排列"
+        mark = ""
+    arrow = f"<span class='dir' aria-hidden='true'>{mark}</span>" if mark else ""
+    href = _skill_href(field, nxt, q, status)
+    return (
+        f"<th class='{klass}' aria-sort='{aria}'>"
+        f"<a class='sort' href='{href}' title='{esc(title)}'>{esc(label)}{arrow}</a>"
+        "</th>"
+    )
+
+
+def _skill_status_options(status: str) -> str:
+    parts = []
+    for value, label in (("", "全部"), ("启用", "启用"), ("停用", "停用")):
+        selected = " selected" if value == status else ""
+        parts.append(f"<option value='{esc(value)}'{selected}>{label}</option>")
+    return "".join(parts)
+
+
+_SKILL_BAR_JS = """<script>
+(function () {
+  var table = document.getElementById("skill-catalog");
+  if (!table) return;
+  var all = document.getElementById("skill-all");
+  function picks() {
+    return Array.prototype.slice.call(table.querySelectorAll("input.pick"));
+  }
+  function selected() {
+    return picks().filter(function (box) { return box.checked; }).map(function (box) { return box.value; });
+  }
+  if (all) {
+    all.addEventListener("change", function () {
+      var on = all.checked;
+      picks().forEach(function (box) { box.checked = on; });
+    });
+  }
+  table.addEventListener("change", function (event) {
+    var box = event.target;
+    if (!box || !box.classList) return;
+    if (box.classList.contains("pick")) {
+      var boxes = picks();
+      if (all) all.checked = boxes.length > 0 && boxes.every(function (item) { return item.checked; });
+      return;
+    }
+    if (!box.classList.contains("skill-on")) return;
+    var want = box.checked;
+    post("/admin/api/skills/enabled", {ids: [box.value], enabled: want}).then(function (ok) {
+      if (ok === false) box.checked = !want;
+    });
+  });
+  function apply(enabled) {
+    var ids = selected();
+    if (!ids.length) {
+      alert("先勾选技能");
+      return;
+    }
+    post("/admin/api/skills/enabled", {ids: ids, enabled: enabled});
+  }
+  var enable = document.getElementById("skills-enable");
+  var disable = document.getElementById("skills-disable");
+  if (enable) enable.addEventListener("click", function () { apply(true); });
+  if (disable) disable.addEventListener("click", function () { apply(false); });
+})();
+</script>"""
+
+
+def skills_page(rows: list[dict], *, sort: str = "", order: str = "", q: str = "", status: str = "") -> str:
+    """Name, call count, updated time, and last call share one header toggle.
+
+    Choosing a column sorts it ascending. Clicking that header again flips the direction.
+    A last call with no time stays after the rows that have one.
+    """
+    if not rows:
+        body = "<p class='empty'>还没有技能。本机做成一件事并把它留下之后，会出现在这里。</p>"
+        return page("共享技能", "skills", body)
+    text, chosen, narrowed = _skill_focus(q, status)
+    field, direction = _skill_sort_state(sort, order)
+    visible = [row for row in rows if _skill_visible(row, text, chosen)]
+    ordered = _sort_skill_rows(visible, field, direction)
+    now = f"<span class='skill-now'>当前 {len(ordered)} 个</span>" if narrowed else ""
+    bar = (
+        "<form class='filters skill-bar' method='get' action='/admin/skills'>"
+        f"<label>搜索<input type='search' name='q' value='{esc(text)}' placeholder='名字或简介'></label>"
+        f"{now}"
+        f"<label>状态<select name='status'>{_skill_status_options(chosen)}</select></label>"
+        "<button class='quiet' type='submit'>筛选</button>"
+        "<button type='button' id='skills-enable'>启用所选</button>"
+        "<button type='button' class='quiet' id='skills-disable'>停用所选</button>"
+        f"<span class='skill-total'>共 {len(rows)} 个</span>"
+        f"<input type='hidden' name='sort' value='{esc(field)}'>"
+        f"<input type='hidden' name='order' value='{esc(direction)}'>"
+        "</form>"
+    )
+    head = (
+        "<colgroup><col class='pick'><col class='skill'><col class='brief'><col class='rev'>"
+        "<col class='device'><col class='when'><col class='count'><col class='latest'><col class='on'></colgroup>"
+        "<tr><th class='pick'><input id='skill-all' type='checkbox' aria-label='勾选当前列表'></th>"
+        + _skill_sort_th("技能", "name", field, direction, "skill", text, chosen)
+        + "<th class='brief'>简介</th><th class='fit'>版本</th><th class='fit'>设备名称</th>"
+        + _skill_sort_th("最近更新", "updated", field, direction, "fit", text, chosen)
+        + _skill_sort_th("调用次数", "calls", field, direction, "fit", text, chosen)
+        + _skill_sort_th("最近调用", "called", field, direction, "fit", text, chosen)
+        + "<th class='fit'>启用</th></tr>"
+    )
+    body_rows = []
+    for row in ordered:
+        rev = str(row.get("rev") or "")
+        skill_id = esc(row.get("id") or "")
+        brief = esc(row.get("position") or "") or "—"
+        shown_rev = esc(rev[:12]) or "—"
+        updated = when(row.get("updated_at")) or "—"
+        count_cell, latest_cell = _usage_cells(row.get("usage"))
+        checked = " checked" if _skill_on(row) else ""
+        body_rows.append(
+            f"<tr data-on='{1 if _skill_on(row) else 0}'>"
+            f"<td class='pick'><input class='pick' type='checkbox' value='{skill_id}' aria-label='勾选 {skill_id}'></td>"
+            f"<td class='skill'>{skill_id}</td>"
+            f"<td class='brief'>{brief}</td>"
+            f"<td class='fit' title='{esc(rev)}'>{shown_rev}</td>"
+            f"<td class='fit'>{esc(display_device_name(row.get('device_name')))}</td>"
+            f"<td class='fit'>{updated}</td>"
+            f"{count_cell}{latest_cell}"
+            "<td class='fit'><label class='switch skill-switch'><span class='knob'>"
+            f"<input class='skill-on' type='checkbox' value='{skill_id}'{checked} aria-label='{skill_id}'>"
+            "<i></i></span></label></td>"
+            "</tr>"
+        )
+    if not body_rows:
+        body_rows.append("<tr><td class='empty' colspan='9'>没有符合的技能。</td></tr>")
+    table = (
+        f"<div class='table-scroll'><table id='skill-catalog' class='sources skills'>{head}{''.join(body_rows)}</table></div>"
+    )
+    return page("共享技能", "skills", bar + table + _SKILL_BAR_JS)
 
 
 def hosts_page(rows: list[dict], fleet: dict | None = None, filters: dict | None = None) -> str:
@@ -6640,18 +7427,15 @@ def hosts_page(rows: list[dict], fleet: dict | None = None, filters: dict | None
     if not fleet_rows:
         fleet_rows.append(f"<tr><td class='empty' colspan='{len(_HOST_COLUMNS)}'>还没有接入的宿主。</td></tr>")
     viewer = "known" if fleet.get("viewer_known") else "unknown"
-    from rogmem.engine import HOST_PROGRAMS, hub_id
+    from rogmem.engine import HOST_PROGRAMS, current_plugin_label, hub_id
     from rogmem.plugin import version as plugin_version
-    from rogmem.onboard import GRANT_MARK, HUB_MARK, host_update_prompt, onboard_prompt
-
-    from rogmem.engine import current_plugin_label
+    from rogmem.onboard import GRANT_MARK, HUB_MARK, onboard_prompt
 
     HOST_BUNDLE_REV = current_plugin_label() or plugin_version()
     summary = plugin_fleet_summary(fleet.get("rows") or [])
 
     hub = hub_id()
     prompt_json = json.dumps(onboard_prompt(GRANT_MARK).replace(HUB_MARK, hub), ensure_ascii=False)
-    update_json = json.dumps(host_update_prompt().replace(HUB_MARK, hub), ensure_ascii=False)
     supported = "、".join(HOST_PROGRAMS)
     hook_hosts = "、".join(name for name in HOST_PROGRAMS if name != "DSH")
     device_filter = _tip("设备名", _HOST_TIPS["设备名"])
@@ -6675,16 +7459,7 @@ def hosts_page(rows: list[dict], fleet: dict | None = None, filters: dict | None
 <p><button type="button" id="add-host-copy">复制提示</button> <button type="button" class="quiet" id="add-host-close">关闭</button></p>
 <p id="add-host-status" class="note"></p>
 </div></div>
-<div id="update-hosts-modal" class="modal" hidden>
-<div class="modal-card wide" role="dialog" aria-modal="true" aria-labelledby="update-hosts-title">
-<h2 id="update-hosts-title">更新宿主插件</h2>
-<p class="note">把下面这段贴给本机任意一个已安装的宿主。它会刷新本机客户端，并把本机所有已支持的宿主（{supported}）的全局规则和 hook 更新到最新。</p>
-<p class="note">不重新发钥匙，不改已有配置，也不动记忆数据。宿主端插件有新版本时执行一次即可。</p>
-<textarea id="update-hosts-prompt" readonly rows="12"></textarea>
-<p><button type="button" id="update-hosts-copy">复制提示</button> <button type="button" class="quiet" id="update-hosts-close">关闭</button></p>
-<p id="update-hosts-status" class="note"></p>
-</div></div>
-{_HOST_FLEET_SCRIPT.replace("__ORIGIN__", _LOCAL_INSTALLER).replace("__PROMPT_TEMPLATE__", prompt_json).replace("__HOST_BUNDLE_REV__", json.dumps(HOST_BUNDLE_REV)).replace("__UPDATE_TEMPLATE__", update_json)}"""
+{_HOST_FLEET_SCRIPT.replace("__ORIGIN__", _LOCAL_INSTALLER).replace("__PROMPT_TEMPLATE__", prompt_json)}"""
     return page("宿主管理", "hosts", fleet_html)
 
 

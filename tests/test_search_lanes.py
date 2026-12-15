@@ -64,6 +64,85 @@ def test_extract_temporal_window_chinese_season_and_english():
     assert extract_temporal_window("没有时间线索", ref) is None
 
 
+def test_a_renamed_page_is_what_a_later_search_opens(tmp_path, monkeypatch):
+    engine = _open(tmp_path, monkeypatch)
+    con = engine.db()
+    con.execute(
+        "INSERT INTO crystallizations(id,type,name,status,summary_json,chapters_json,body_md) VALUES('north','概念','北窗','active','{}','{}','窗页')"
+    )
+    con.execute(
+        "UPDATE crystallizations SET envelope_json=? WHERE id='north'",
+        ('{"aliases":["小北"]}',),
+    )
+    con.commit()
+    first = [item["crystal"] for _key, item in engine._pages_opened_by("小北", 3)]
+    assert first == ["北窗"], first
+    con.execute("UPDATE crystallizations SET name='灯塔', revision=COALESCE(revision, 0) + 1 WHERE id='north'")
+    con.commit()
+    renamed = [item["crystal"] for _key, item in engine._pages_opened_by("灯塔", 3)]
+    assert renamed == ["灯塔"], renamed
+    stale = [item["crystal"] for _key, item in engine._pages_opened_by("北窗", 3)]
+    assert stale == [], stale
+
+
+def test_graph_lane_does_not_open_pages_that_cannot_enter_the_answer(tmp_path, monkeypatch):
+    """The answer is a short list. A weaker link's page cannot displace a stronger one."""
+    from rogmem.search_lanes import graph_lane
+
+    engine = _open(tmp_path, monkeypatch)
+    con = engine.db()
+    now = "2026-06-01T00:00:00+00:00"
+    con.execute(
+        """INSERT INTO sources(id,kind,ingested_at,content_hash,body,status,lane)
+           VALUES('cap-src','user',?,'cap-h','夹具','已萃取','fast')""",
+        (now,),
+    )
+    con.execute(
+        "INSERT INTO crystallizations(id,type,name,status,summary_json,chapters_json,body_md) VALUES('seed','概念','入口','active','{}','{}','入口页')"
+    )
+    con.execute(
+        "INSERT INTO crystallizations(id,type,name,status,summary_json,chapters_json,body_md) VALUES('hub','工程','灯塔','active','{}','{}','灯塔页正文')"
+    )
+    con.execute(
+        """INSERT INTO statements(id,crystal_id,field,text,quote,source_id,trust,rank,event_at,created_at)
+           VALUES('st-hub','hub','概述','雾灯口令只写在灯塔','雾灯口令只写在灯塔','cap-src','written','user',?,?)""",
+        (now, now),
+    )
+    for index in range(8):
+        con.execute(
+            "INSERT INTO edges(id,src,dst,kind,statement_id,ended) VALUES(?,?,?,?,?,0)",
+            (f"e-hub-{index}", "seed", "hub", "关联", "st-hub"),
+        )
+    for index in range(6):
+        cid = f"weak-{index}"
+        con.execute(
+            "INSERT INTO crystallizations(id,type,name,status,summary_json,chapters_json,body_md) VALUES(?,?,?,'active','{}','{}',?)",
+            (cid, "概念", f"旁支{index}", f"旁支{index}的正文"),
+        )
+        con.execute(
+            "INSERT INTO edges(id,src,dst,kind,statement_id,ended) VALUES(?,?,?,?,?,0)",
+            (f"e-weak-{index}", "seed", cid, "关联", ""),
+        )
+    con.commit()
+    sqls: list[str] = []
+    con.set_trace_callback(sqls.append)
+    hits, raw = graph_lane(
+        con,
+        "入口",
+        identity_crystal_ids=["seed"],
+        statement_crystal_ids=[],
+        budget=2,
+    )
+    con.set_trace_callback(None)
+    body_reads = sum(1 for sql in sqls if "body_md" in sql)
+    texts = [item.get("text", "") for _key, item in hits]
+    assert body_reads <= 2, body_reads
+    assert any("灯塔" in text for text in texts), hits
+    assert any("雾灯口令" in text for text in texts), hits
+    assert all("旁支" not in text for text in texts), hits
+    assert raw > len(hits)
+
+
 def test_graph_lane_reaches_neighbour_statement(tmp_path, monkeypatch):
     engine = _open(tmp_path, monkeypatch)
     con = engine.db()

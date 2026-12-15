@@ -13,4 +13,5 @@ rogmem/host_client.tar.gz
 rogmem/host_client.whl
 build/
 !rogmem/vendor/three/build/
+!rogmem/vendor/preview/pdfjs/build/
 rogmem/PLUGIN_VERSION

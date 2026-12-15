@@ -234,6 +234,9 @@ def _apply_then_sidecar(
 # 写锁。最外层释放时，本线程连接上还开着的写事务当场收口（见 txguard）：一个写事务
 # 活不过它的锁，漏掉的 commit 不会再把整库写入卡住几十分钟。
 LOCK = txguard.WriteLock(lambda: getattr(_LOCAL, "con", None))
+# 清扫自己排队用的锁。整库巡检不再抱 LOCK（一抱就是几分钟，控制台跟着停），
+# 但两次清扫不能同时在跑，这里只保证清扫与清扫之间串行。
+_SWEEP_LOCK = threading.Lock()
 _CHUNK_SEQ: contextvars.ContextVar[int | None] = contextvars.ContextVar("rogmem_chunk_seq", default=None)
 # The queue row this distill thread is allowed to finish. Empty for a direct call.
 _ATTEMPT: contextvars.ContextVar[int | None] = contextvars.ContextVar("rogmem_attempt", default=None)
@@ -1049,6 +1052,9 @@ def connect(data: Path, scan: Path) -> None:
     # after the last commit. Left open, this connection holds the single writer
     # slot for the life of the process, and every other thread is refused with
     # "database is locked". Start up ends with a clean connection.
+    from rogmem.skill_store import ensure as ensure_skill_store
+
+    ensure_skill_store(con)
     con.commit()
 
 
@@ -2239,6 +2245,25 @@ def agent_by_token(token: str, device_id: str | None) -> sqlite3.Row | None:
     return row
 
 
+def agent_for_skill_use(token: str, device_id: str | None) -> sqlite3.Row | None:
+    """Resolve a host key so a stopped host can still deliver queued skill uses.
+
+    Enabled and stopped keys match. Pending and rejected keys do not.
+    This does not refresh last_used, does not add to call_count, and does not re-enable the host.
+    """
+    digest = hashlib.sha256(token.encode()).hexdigest()
+    row = db().execute(
+        "SELECT * FROM agents WHERE key_hash=? AND status IN ('启用', '停用')",
+        (digest,),
+    ).fetchone()
+    if not row:
+        return None
+    device = (device_id or "").strip()
+    if not device or device != row["device_id"]:
+        return None
+    return row
+
+
 def disable_agent(agent_id: str) -> None:
     with LOCK:
         db().execute("UPDATE agents SET status='停用' WHERE id=?", (agent_id,))
@@ -2319,40 +2344,38 @@ def flush_memory_calls(*, wait: float = 0.0) -> bool:
 def note_memory_call(agent_id: str) -> None:
     """Count one successful memory read. Writes and internal distill are not calls.
 
-    The count never fails the read it counts. It waits a moment for the write lock;
-    when the lock stays busy the count waits in memory until a later read lands it.
+    The count never fails the read it counts, and the reader does not wait on it.
+    When the lock is free the count lands now. When a writer holds the lock the
+    count stays in memory until a later read finds the lock free.
     """
     agent_id = (agent_id or "").strip()
     if not agent_id:
         return
     with _PENDING_CALLS_GUARD:
         _PENDING_CALLS[agent_id] = _PENDING_CALLS.get(agent_id, 0) + 1
-    flush_memory_calls(wait=0.5)
-
-
-def list_agents() -> list[dict]:
-    rows = db().execute(
-        "SELECT id,display_name,program,device_name,device_id,status,pubkey,last_used FROM agents ORDER BY created_at"
-    ).fetchall()
-    out = []
-    for row in rows:
-        item = dict(row)
-        try:
-            item["code"] = crypto.code_for(crypto.b64decode(item.pop("pubkey")))
-        except Exception:
-            item.pop("pubkey", None)
-            item["code"] = ""
-        out.append(item)
-    return out
+    flush_memory_calls(wait=0)
 
 
 def reject_agent(agent_id: str) -> dict:
+    """Drop one unclaimed request. The same device and program can apply again.
+
+    This does not leave a permanent refusal. A host that already holds a key
+    can only be stopped. A row already marked refused stays that way: this
+    call does not create that mark.
+    """
     with LOCK:
         con = db()
         row = con.execute("SELECT status FROM agents WHERE id=?", (agent_id,)).fetchone()
-        if not row or row["status"] != "待放行":
-            return {"ok": False, "error": "只能拒绝待放行"}
-        con.execute("UPDATE agents SET status='已拒绝' WHERE id=?", (agent_id,))
+        if not row:
+            return {"ok": False, "error": "没有这一条"}
+        status = row["status"]
+        if status == "已拒绝":
+            return {"ok": True, "status": "已拒绝"}
+        if status in {"启用", "停用"}:
+            return {"ok": False, "error": "已经领过钥匙的只能停用"}
+        if status not in {"待放行", "待领取"}:
+            return {"ok": False, "error": "现在不能拒绝"}
+        con.execute("DELETE FROM agents WHERE id=?", (agent_id,))
         con.commit()
     return {"ok": True}
 
@@ -3074,40 +3097,6 @@ def _sha256_file(path: Path) -> str:
     return digest.hexdigest()
 
 
-def ingest_saved(
-    filename: str,
-    source: Path,
-    device_name: str | None = None,
-    *,
-    origin: str = ORIGIN_BATCH,
-) -> dict:
-    """Copy one document into the scan directory and read it. The source file stays."""
-    safe = Path(filename).name
-    suffix = Path(safe).suffix.lower().lstrip(".")
-    if not safe or suffix not in accepted_suffixes():
-        return {"ok": False, "error": "不接受的文件类型", "filename": safe}
-    try:
-        size = source.stat().st_size
-    except OSError:
-        return {"ok": False, "error": "没有这个文件", "filename": safe}
-    if size > DOCUMENT_MAX_BYTES:
-        return {"ok": False, "error": "文件太大", "filename": safe}
-    root = active_scan()
-    if root is None:
-        return {"ok": False, "error": "没有扫描目录", "filename": safe}
-    root.mkdir(parents=True, exist_ok=True)
-    digest = _sha256_file(source)
-    dest = root / safe
-    if dest.exists() and _sha256_file(dest) != digest:
-        dest = root / f"{Path(safe).stem}-{digest[:8]}{Path(safe).suffix}"
-    if source.resolve() != dest.resolve():
-        shutil.copyfile(source, dest)
-    result = ingest_file(dest, device_name=device_name, origin=origin)
-    if not result.get("duplicate"):
-        result["filename"] = dest.name
-    return result
-
-
 def import_bytes(filename: str, data: bytes, device_name: str | None = None) -> dict:
     safe = Path(filename).name
     suffix = Path(safe).suffix.lower().lstrip(".")
@@ -3433,22 +3422,6 @@ def _queue_source(con: sqlite3.Connection, source_id: str, lane: str) -> None:
     )
 
 
-def _fill_missing_vectors(con: sqlite3.Connection, source_id: str) -> None:
-    if _EMBED == "fastembed" and not _embedder_ready():
-        return
-    rows = con.execute(
-        "SELECT id, text, vec_json FROM chunks WHERE source_id=? AND role!='parent'",
-        (source_id,),
-    ).fetchall()
-    with bind_source(source_id):
-        for row in rows:
-            if row["vec_json"] or not (row["text"] or "").strip():
-                continue
-            vec = _embed_one(row["text"])
-            if vec:
-                con.execute("UPDATE chunks SET vec_json=? WHERE id=?", (json.dumps(vec), row["id"]))
-
-
 def _vector_outcome(con: sqlite3.Connection, source_id: str) -> str:
     """ready, wait for the local model, or fail after a real attempt."""
     if _EMBED in {"", "off"} or _vectors_ready(con, source_id):
@@ -3674,15 +3647,6 @@ def select_embed_model(model_id: str) -> dict:
     return {"ok": True, "model": model_id, "label": allowed[model_id]["label"]}
 
 
-def embed_public() -> dict:
-    current = ""
-    try:
-        current = embed_model_id()
-    except Exception:
-        current = EMBED_PRESETS[0]["id"]
-    return {"current": current, "presets": [dict(item) for item in EMBED_PRESETS]}
-
-
 def _retire_stage_token(name: str) -> str:
     """The lamp now called 并页 was stored as 整合. Only the migration reads the old token."""
     return "并页" if name == "整合" else name
@@ -3831,10 +3795,6 @@ def _plan_document(path: Path, sections: list[tuple[str, str]]) -> list[dict]:
         chunk, seq = _planned_chunks(body, header, seq)
         planned.extend(chunk)
     return planned
-
-
-def _index_document(con: sqlite3.Connection, source_id: str, path: Path, sections: list[tuple[str, str]]) -> None:
-    _write_planned(con, source_id, _plan_document(path, sections))
 
 
 def _index_text(con: sqlite3.Connection, source_id: str, text: str, filename: str = "") -> None:
@@ -4528,10 +4488,6 @@ class ProviderRefused(ModelCallFailed):
         self.code = code
 
 
-def _call_not_taken(exc: BaseException) -> bool:
-    return isinstance(exc, ProviderRefused)
-
-
 MISSING_DISTILL_MODEL = "没有配置萃取模型"
 MISSING_PROVIDER_KEY = "供应商密钥还没填"
 DEFAULT_MINIMAX_ID = "minimax-cn"
@@ -4571,12 +4527,6 @@ def _with_vector(display: str, vector: str) -> str:
     if not vector:
         return display
     return display + "~" + vector
-
-
-def _pipeline_value(stage: str, state: str) -> str:
-    if stage == "完成":
-        return "完成:ok"
-    return f"{stage}:{state}"
 
 
 def _split_memory(current: str) -> tuple[set[str], str]:
@@ -6481,15 +6431,6 @@ def _is_crumb_line(line: str) -> bool:
     return False
 
 
-def _first_real_line(full: str) -> str:
-    for raw in (full or "").splitlines():
-        line = raw.strip()
-        if _is_opening_chrome(line):
-            continue
-        return line
-    return ""
-
-
 def _is_opening_chrome(line: str) -> bool:
     """Image crumbs and infobox fields are not a document lead."""
     if _is_crumb_line(line):
@@ -6904,16 +6845,6 @@ def _pack_library_candidate(crystal, extra_aliases: list[str] | None = None) -> 
         "key_fields": dict(getattr(crystal, "keys", None) or {}),
         "body_injection": "full",
     }
-
-
-def _integrate_decision(data) -> str:
-    inner = data["result"] if isinstance(data, dict) and isinstance(data.get("result"), dict) else data
-    if not isinstance(inner, dict):
-        return ""
-    ident = inner.get("identity")
-    if isinstance(ident, dict):
-        return str(ident.get("decision") or ident.get("identity") or "")
-    return str(ident or "")
 
 
 def _full_library_pack(hit: dict) -> dict:
@@ -9947,13 +9878,6 @@ def _row_for_named_page(con, source, page: dict, owner, owner_labels: list[str])
     return row, ""
 
 
-def _existing_page_body(con, source, page: dict, owner, owner_labels: list[str]) -> str:
-    row, _repo = _row_for_named_page(con, source, page, owner, owner_labels)
-    if row is None:
-        return ""
-    return (hydrate(row).body_md or "").strip()
-
-
 def _page_priors(source, prepared: list[dict]) -> list[dict]:
     """What each page would merge into. Read outside the model call."""
     with LOCK:
@@ -11154,10 +11078,6 @@ def _link_statement_source(con, statement_id: str, source_id: str, quote: str) -
     )
 
 
-def _style_delta(previous: str, text: str) -> str:
-    return style_delta(previous, text)
-
-
 def _refresh_live_quote(con, crystal_id, field, chapter, text, quote, source) -> None:
     """Keep a live citation when the page already contains the wording."""
     if not quote or source is None:
@@ -11961,6 +11881,50 @@ def _open_labels(name: str, envelope_json: str, extra: list[str]) -> tuple[str, 
     return title, aliases
 
 
+# A call counter or a queue write is not a renamed page. The stamp is the
+# active pages' own names and envelopes, so unrelated commits do not throw
+# the index away.
+_OPENED_BY_INDEX: tuple | None = None
+
+
+def _published_name_index() -> list[tuple[str, str, list[tuple[str, str, str, bool]]]]:
+    """Labels a page can be opened by, folded once per write rather than once per query."""
+    global _OPENED_BY_INDEX
+    from rogmem.names import name_key, pinyin_key
+
+    con = db()
+    stamp_row = con.execute(
+        """SELECT COUNT(*),
+                  COALESCE(MAX(revision), 0),
+                  COALESCE(SUM(LENGTH(name) + LENGTH(IFNULL(envelope_json, ''))), 0)
+           FROM crystallizations WHERE status='active'"""
+    ).fetchone()
+    stamp = (str(_DATA), int(stamp_row[0]), int(stamp_row[1]), int(stamp_row[2]))
+    cached = _OPENED_BY_INDEX
+    if cached is not None and cached[0] == stamp:
+        return cached[1]
+    owner_extra = _owner_labels()
+    built: list[tuple[str, str, list[tuple[str, str, str, bool]]]] = []
+    rows = con.execute(
+        """SELECT id, name, IFNULL(envelope_json,'') AS envelope_json
+           FROM crystallizations WHERE status='active'"""
+    )
+    for row in rows:
+        extra = owner_extra if row["id"] == "owner" else []
+        title, aliases = _open_labels(row["name"] or "", row["envelope_json"] or "", extra)
+        labels: list[tuple[str, str, str, bool]] = []
+        seen: set[str] = set()
+        for raw in (title, *aliases):
+            label = str(raw or "").strip()
+            if not label or label in seen or label in {"尚无来源", "暂无来源"}:
+                continue
+            seen.add(label)
+            labels.append((label, name_key(label), pinyin_key(label), label == title))
+        built.append((row["id"], title, labels))
+    _OPENED_BY_INDEX = (stamp, built)
+    return built
+
+
 def _pages_opened_by(query: str, limit: int) -> list[tuple[str, dict]]:
     """Pages whose published name is what the query is asking for.
 
@@ -11968,27 +11932,28 @@ def _pages_opened_by(query: str, limit: int) -> list[tuple[str, dict]]:
     only mentions the name then outranks the page a reader would open by that
     name. This lane asks the same question the rest of the system asks when it
     opens a page: is this query one of the names the page already publishes?
+    The labels themselves are a property of the pages, so a query does not
+    parse every envelope again to ask it.
     """
     from rogmem.crystal_index import excerpt, readable_text
-    from rogmem.distill_match import page_identity
+    from rogmem.names import name_key, pinyin_key, prepared_names_correspond
 
     text = (query or "").strip()
     if not text or limit <= 0:
         return []
-    owner_extra = _owner_labels()
+    query_key = name_key(text)
+    query_spoken = pinyin_key(text)
     ranked: list[tuple[int, int, str, str]] = []
-    rows = db().execute(
-        """SELECT id, name, IFNULL(envelope_json,'') AS envelope_json
-           FROM crystallizations WHERE status='active'"""
-    )
-    for row in rows:
-        extra = owner_extra if row["id"] == "owner" else []
-        title, aliases = _open_labels(row["name"] or "", row["envelope_json"] or "", extra)
-        identity = page_identity(text, title, aliases)
-        if identity is None:
+    for crystal_id, title, labels in _published_name_index():
+        matched: list[tuple[int, int]] = []
+        for _label, folded, spoken, is_title in labels:
+            if not prepared_names_correspond(query_key, query_spoken, folded, spoken):
+                continue
+            matched.append((0 if is_title else 1, len(folded)))
+        if not matched:
             continue
-        tier, span = identity
-        ranked.append((tier, -span, title, row["id"]))
+        tier, span = min(matched, key=lambda item: (item[0], -item[1]))
+        ranked.append((tier, -span, title, crystal_id))
     ranked.sort()
     hits: list[tuple[str, dict]] = []
     for _tier, _span, _title, crystal_id in ranked[:limit]:
@@ -12494,18 +12459,6 @@ def _resolve_statement_valid_until(field, chapter, event_at, valid_until) -> str
     return (_event_date(event_at).date() + timedelta(days=_soft_ttl_days())).isoformat()
 
 
-def _as_clock(now) -> datetime:
-    if isinstance(now, datetime):
-        return now if now.tzinfo else now.replace(tzinfo=timezone.utc)
-    if now:
-        try:
-            parsed = datetime.fromisoformat(str(now).replace("Z", "+00:00"))
-            return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
-        except ValueError:
-            pass
-    return datetime.now(timezone.utc)
-
-
 def _valid_until_expired(valid_until, now: datetime) -> bool:
     parsed = parse_valid_until(valid_until)
     if not parsed:
@@ -12669,28 +12622,6 @@ def _maybe_dual_land_engineering(
         )
 
 
-def _slice_live_rows(rows, *, field_names, chapter_names, now: datetime, allow_undated: bool) -> tuple[list[str], list[str]]:
-    live: list[str] = []
-    expired: list[str] = []
-    for row in rows:
-        field = row["field"] or ""
-        chapter = row["chapter"] or ""
-        if field not in field_names and chapter not in chapter_names:
-            continue
-        text = (row["text"] or "").strip()
-        if not text:
-            continue
-        until = _effective_valid_until(row, allow_undated=allow_undated)
-        if _valid_until_expired(until, now):
-            expired.append(text)
-            continue
-        if not allow_undated and not until:
-            expired.append(text)
-            continue
-        live.append(text)
-    return live, expired
-
-
 CORE_BUDGET_DEFAULT = 15000
 CORE_BUDGET_MIN = 1000
 CORE_BUDGET_MAX = 200000
@@ -12712,18 +12643,6 @@ def _parse_before(before: str) -> tuple[str, str]:
         at, _, sid = text.partition("\t")
         return at, sid
     return "", text
-
-
-def _turn_in_project(project_ref: str, project: str) -> bool:
-    ref = (project_ref or "").strip()
-    if not ref or not project:
-        return False
-    if ref == project or _project_ref_hits(project, ref) or _project_ref_hits(ref, project):
-        return True
-    row = _project_crystal(project)
-    if row is None:
-        return False
-    return any(_project_ref_hits(ref, address) for address in _project_addresses(row))
 
 
 def _older_than(event_at: str, source_id: str, before_at: str, before_id: str) -> bool:
@@ -13486,16 +13405,6 @@ def _birth_text(summary: dict) -> str:
         if value and value != "尚无来源":
             return value
     return ""
-
-
-def _age(date_text: str) -> str:
-    m = re.search(r"(\d{4})-(\d{2})-(\d{2})", date_text)
-    if not m:
-        return "尚无来源"
-    born = datetime(int(m.group(1)), int(m.group(2)), int(m.group(3)), tzinfo=timezone.utc)
-    now = datetime.now(timezone.utc)
-    years = now.year - born.year - ((now.month, now.day) < (born.month, born.day))
-    return str(years)
 
 
 def backfill_revision_basis(con) -> None:
@@ -14541,17 +14450,6 @@ def _crystal_where(type_name: str, status: str) -> tuple[list[str], list[str]]:
     return where, args
 
 
-def list_crystals(type_name: str = "", status: str = "active") -> list[dict]:
-    where, args = _crystal_where(type_name, status)
-    rows = db().execute(
-        f"""SELECT id,type,name,status FROM crystallizations
-            WHERE {' AND '.join(where)}
-            ORDER BY CASE id WHEN 'owner' THEN 0 ELSE 1 END, name""",
-        args,
-    ).fetchall()
-    return [dict(r) for r in rows]
-
-
 def crystal_nav_slice(type_name: str = "", status: str = "active", offset: int = 0) -> dict:
     """One window of the crystal nav. The sidebar asks for the next window when scrolled."""
     where, args = _crystal_where(type_name, status)
@@ -15239,17 +15137,6 @@ _UNKNOWN_JOB_RESPONSE = {"ok": False, "refused": "unknown-job"}
 
 def _job_row_to_dict(row) -> dict:
     return {key: row[key] for key in row.keys()}
-
-
-def _parse_iso(value: str):
-    if not value:
-        return None
-    from datetime import datetime
-
-    try:
-        return datetime.fromisoformat(value)
-    except ValueError:
-        return None
 
 
 def _iso_plus(seconds: int) -> str:
@@ -16152,6 +16039,54 @@ def _session_counts(con: sqlite3.Connection, agents: list[dict]) -> dict[str, di
     return counts
 
 
+def plugin_gap_for_report(reported: str = "") -> dict | None:
+    """Whether one reported plugin id is behind the hub. No device or viewer here."""
+    from rogmem import plugin
+
+    status = _plugin_status(reported or "")
+    if status not in {plugin.INCOMPATIBLE, plugin.OUTDATED}:
+        return None
+    label = plugin_label_of(reported) or (plugin.OLD_LABEL if reported else "")
+    latest = current_plugin_label() or plugin.version()
+    return {"status": status, "reported_label": label, "latest_label": latest}
+
+
+def viewing_plugin_gap(viewer_device_id: str = "", viewer_device_name: str = "") -> dict | None:
+    """The viewing computer's plugin, when an enabled host there is behind the hub.
+
+    Behind means a hook on this computer reported a plugin id the hub does not call
+    current: outdated, or a series too old to keep running. An empty report is not
+    a detected update. Another computer being behind does not count, and an unknown
+    viewer counts as nobody. A live door alone does not name the viewer.
+    """
+    from rogmem import plugin
+
+    stored = [
+        dict(row)
+        for row in db().execute(
+            """SELECT device_id, device_name, COALESCE(plugin_version, '') AS plugin_version
+               FROM agents
+               WHERE status = '启用'"""
+        )
+    ]
+    local_ids, known = _local_device_ids(stored, viewer_device_id, viewer_device_name)
+    if not known:
+        return None
+    rank = {plugin.INCOMPATIBLE: 0, plugin.OUTDATED: 1}
+    behind: list[tuple[int, str, str]] = []
+    for item in stored:
+        if item["device_id"] not in local_ids:
+            continue
+        status = _plugin_status(item.get("plugin_version") or "")
+        if status not in rank:
+            continue
+        behind.append((rank[status], status, str(item.get("plugin_version") or "")))
+    if not behind:
+        return None
+    _rank, status, reported = min(behind)
+    return plugin_gap_for_report(reported)
+
+
 def list_connected_hosts(
     *,
     viewer_device_id: str = "",
@@ -16934,6 +16869,8 @@ def _mark_possible_same(con, focus_ids: set[str] | None = None) -> int:
                 marked += 1
                 if not _identity_denied(con, left["id"], right["id"], left["name"], right["name"]):
                     _merge_pair(con, left["id"], right["id"], "")
+                # 标记完就提交：两条标记之间是成对的比读，写事务不能一路开到最后。
+                con.commit()
     return marked
 
 
@@ -16977,6 +16914,8 @@ def _rejudge_possible_same(con) -> int:
                 newer = source
         if newer is None:
             continue
+        # 裁决要调模型，一次可能几十秒。先把写事务结掉，槽位不能跟在模型调用后面走。
+        con.commit()
         try:
             answer = _ask_same_entity(name_a, name_b, detail.get("anchors") or [], newer["body"] or "")
         except Exception:
@@ -17003,6 +16942,7 @@ def _rejudge_possible_same(con) -> int:
                 ),
             ),
         )
+        con.commit()
         asked += 1
     return asked
 
@@ -17139,7 +17079,7 @@ def _strike_features(con, *, store=None) -> int:
             holder="sweep:strike",
             sidecar=sidecar,
             injected=store is not None,
-            commit=False,
+            commit=True,
         )
         changed += 1
     return changed
@@ -17219,7 +17159,7 @@ def _move_started_features(con, *, store=None) -> int:
             holder="sweep:move",
             sidecar=sidecar,
             injected=store is not None,
-            commit=False,
+            commit=True,
         )
         changed += 1
     return changed
@@ -17371,11 +17311,23 @@ def _split_denied(con, body: str, source_id: str) -> int:
 
 
 def _explicit_same_merge(con) -> int:
-    """Merge only when one sentence names both pages and says they are the same."""
+    """Merge only when one sentence names both pages and says they are the same.
+
+    正文只走一遍：原先把 ``sources`` 每个类型组各扫一次，全表正文扫 N 遍且一直开着
+    写事务，唯一写者槽位就被抱到所有组扫完。候选句先取齐，再按组认页。
+    """
     rows = con.execute("SELECT id, type, name FROM crystallizations WHERE status='active'").fetchall()
     grouped: dict[str, list] = {}
     for row in rows:
         grouped.setdefault(row["type"], []).append(row)
+    hits: list[tuple[str, str]] = []
+    for source in con.execute("SELECT id, body FROM sources"):
+        body = source["body"] or ""
+        if not any(phrase in body for phrase in _SAME_PHRASE):
+            continue
+        for sentence in re.split(r"[。！？\n]", body):
+            if any(phrase in sentence for phrase in _SAME_PHRASE):
+                hits.append((source["id"], sentence))
     merged = 0
     for group in grouped.values():
         if len(group) < 2:
@@ -17384,47 +17336,43 @@ def _explicit_same_merge(con) -> int:
         by_name: dict[str, list] = {}
         for row in group:
             by_name.setdefault(row["name"], []).append(row)
-        for source in con.execute("SELECT id, body FROM sources"):
-            body = source["body"] or ""
-            if not any(phrase in body for phrase in _SAME_PHRASE):
+        for source_id, sentence in hits:
+            found = _bare_name_set(sentence, names)
+            if len(found) < 2:
                 continue
-            for sentence in re.split(r"[。！？\n]", body):
-                if not any(phrase in sentence for phrase in _SAME_PHRASE):
-                    continue
-                found = _bare_name_set(sentence, names)
-                if len(found) < 2:
-                    continue
-                live = []
-                seen: set[str] = set()
-                for name in found:
-                    for row in by_name.get(name, []):
-                        if row["id"] in seen:
-                            continue
-                        current = con.execute(
-                            "SELECT id FROM crystallizations WHERE id=? AND status='active'",
-                            (row["id"],),
-                        ).fetchone()
-                        if current is None:
-                            continue
-                        seen.add(row["id"])
-                        live.append(current)
-                if len(live) < 2:
-                    continue
-                keep = _older_crystal(con, live)
-                for other in live:
-                    if other["id"] == keep["id"]:
+            live = []
+            seen: set[str] = set()
+            for name in found:
+                for row in by_name.get(name, []):
+                    if row["id"] in seen:
                         continue
-                    before = con.execute(
-                        "SELECT status FROM crystallizations WHERE id=?",
-                        (other["id"],),
+                    current = con.execute(
+                        "SELECT id FROM crystallizations WHERE id=? AND status='active'",
+                        (row["id"],),
                     ).fetchone()
-                    _merge_into(con, keep["id"], other["id"], source["id"])
-                    after = con.execute(
-                        "SELECT status FROM crystallizations WHERE id=?",
-                        (other["id"],),
-                    ).fetchone()
-                    if before and after and before["status"] == "active" and after["status"] == "已合并":
-                        merged += 1
+                    if current is None:
+                        continue
+                    seen.add(row["id"])
+                    live.append(current)
+            if len(live) < 2:
+                continue
+            keep = _older_crystal(con, live)
+            for other in live:
+                if other["id"] == keep["id"]:
+                    continue
+                before = con.execute(
+                    "SELECT status FROM crystallizations WHERE id=?",
+                    (other["id"],),
+                ).fetchone()
+                _merge_into(con, keep["id"], other["id"], source_id)
+                # 合完一篇就提交，别让写事务跨到下一对。
+                con.commit()
+                after = con.execute(
+                    "SELECT status FROM crystallizations WHERE id=?",
+                    (other["id"],),
+                ).fetchone()
+                if before and after and before["status"] == "active" and after["status"] == "已合并":
+                    merged += 1
     return merged
 
 
@@ -18372,45 +18320,70 @@ def run_scheduled_reconcile() -> dict | None:
 
 
 def sweep(scheduled: bool = False) -> dict:
-    """Requeue failures and repair stale overviews. A scheduled run does not summarize the day."""
-    with LOCK:
+    """Requeue failures and repair stale overviews. A scheduled run does not summarize the day.
+
+    每个整库巡检（同一实体裁决、扫全表正文）都不在一条开着的写事务里跑，且各自提交完
+    才轮到下一个。把一个模型调用或一次全表扫描留在写事务里，SQLite 的唯一写者槽位就
+    会被抱上几分钟；这段时间里所有别的写——包括管理台生成准入凭证——都会被
+    "database is locked" 拒掉。某一段抛异常就回滚并记账，不能把槽位留在手里。
+    """
+    with _SWEEP_LOCK:
         con = db()
-        cur = con.execute("UPDATE queue SET state='queued', next_at=NULL, attempts=0 WHERE state='failed'")
-        rejudged = 0
-        possible = _mark_possible_same(con)
-        identified = _rejudge_possible_same(con)
-        merged = _explicit_same_merge(con)
-        struck = _strike_features(con)
-        started = _move_started_features(con)
-        refreshed = 0
-        for row in con.execute("SELECT id, type, name FROM crystallizations"):
-            if _persist_overview(
-                con,
-                row["id"],
-                row["type"],
-                row["name"],
-                holder="sweep:overview",
-            ):
-                refreshed += 1
-        note = f"重开失败项 {cur.rowcount} 条，重写概述 {refreshed} 篇，再裁决 {rejudged} 条，可能同一实体 {possible} 对，辨认 {identified} 对，合并 {merged} 篇，划掉特性 {struck} 篇，开工 {started} 篇"
-        if scheduled:
-            note = "到点触发。" + note
-        con.execute(
-            "INSERT INTO decisions(created_at,kind,detail) VALUES(?,?,?)",
-            (utcnow(), "清扫", note),
-        )
-        con.commit()
-        return {
-            "scheduled": scheduled,
-            "requeued": cur.rowcount,
-            "overviews": refreshed,
-            "rejudged": rejudged,
-            "possible": possible,
-            "identified": identified,
-            "merged": merged,
-            "struck": struck,
-            "started": started,
-        }
+        try:
+            with LOCK:
+                cur = con.execute("UPDATE queue SET state='queued', next_at=NULL, attempts=0 WHERE state='failed'")
+                requeued = cur.rowcount
+                con.commit()
+            rejudged = 0
+            possible = _mark_possible_same(con)
+            con.commit()
+            identified = _rejudge_possible_same(con)
+            con.commit()
+            merged = _explicit_same_merge(con)
+            con.commit()
+            struck = _strike_features(con)
+            con.commit()
+            started = _move_started_features(con)
+            con.commit()
+            refreshed = 0
+            for row in con.execute("SELECT id, type, name FROM crystallizations"):
+                if _persist_overview(
+                    con,
+                    row["id"],
+                    row["type"],
+                    row["name"],
+                    holder="sweep:overview",
+                ):
+                    refreshed += 1
+            note = f"重开失败项 {requeued} 条，重写概述 {refreshed} 篇，再裁决 {rejudged} 条，可能同一实体 {possible} 对，辨认 {identified} 对，合并 {merged} 篇，划掉特性 {struck} 篇，开工 {started} 篇"
+            if scheduled:
+                note = "到点触发。" + note
+            with LOCK:
+                con.execute(
+                    "INSERT INTO decisions(created_at,kind,detail) VALUES(?,?,?)",
+                    (utcnow(), "清扫", note),
+                )
+                con.commit()
+            return {
+                "scheduled": scheduled,
+                "requeued": requeued,
+                "overviews": refreshed,
+                "rejudged": rejudged,
+                "possible": possible,
+                "identified": identified,
+                "merged": merged,
+                "struck": struck,
+                "started": started,
+            }
+        except Exception as exc:
+            con.rollback()
+            with LOCK:
+                con.execute(
+                    "INSERT INTO decisions(created_at,kind,detail) VALUES(?,?,?)",
+                    (utcnow(), "清扫", f"这次没有跑完：{type(exc).__name__}"[:200]),
+                )
+                con.commit()
+            raise
 
 
 def run_scheduled_sweep() -> dict | None:
@@ -18531,13 +18504,6 @@ def active_scan() -> Path | None:
         if path.is_dir():
             return path
     return _SCAN
-
-
-def read_document(path: Path) -> str:
-    """The same read as import. One document, one way of turning it into text."""
-    from rogmem.sections import join_sections, read_sections
-
-    return join_sections(read_sections(path))
 
 
 def _provider_fernet():
@@ -20408,10 +20374,6 @@ def _apply_outcome_for_source(outcome, fingerprint: str) -> bool:
         return True
     _remember_release_failure(kind, error_text(kind), fingerprint)
     return False
-
-
-def _apply_outcome(outcome) -> bool:  # back-compat for in-tree callers
-    return _apply_outcome_for_source(outcome, _current_fingerprint())
 
 
 def _read_holding() -> bool:

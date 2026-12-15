@@ -144,33 +144,6 @@ def _name_alias_hits(text: str, library: list) -> list[dict]:
     return [item for position, item in enumerate(members) if position in matched]
 
 
-def page_identity(query: str, name: str, aliases: list[str] | None = None) -> tuple[int, int] | None:
-    """The query is a name this page is opened by.
-
-    A longer question that merely contains the name is a different question.
-    That one belongs to full-text search. The first number is smaller for the
-    page's own title than for another published name. The second is the length
-    of the matched name.
-    """
-    text = (query or "").strip()
-    title = str(name or "").strip()
-    labels: list[str] = []
-    for raw in [title, *(aliases or [])]:
-        label = str(raw or "").strip()
-        if label and label not in labels and label not in {"尚无来源", "暂无来源"}:
-            labels.append(label)
-    if not text or not labels:
-        return None
-    matched: list[tuple[int, int]] = []
-    for label in labels:
-        if not names_correspond(text, label):
-            continue
-        matched.append((0 if label == title else 1, len(name_key(label))))
-    if not matched:
-        return None
-    return min(matched, key=lambda item: (item[0], -item[1]))
-
-
 class _BodyScan:
     """One body, prepared once, so every label reads it without re-transliterating it.
 

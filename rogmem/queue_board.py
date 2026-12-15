@@ -740,37 +740,6 @@ def _schedule_done_seals(keys: list[str]) -> None:
     _SEAL_WAKE.set()
 
 
-def _wait_done_seals(con, keys: list[str]) -> None:
-    """Deprecated name: the admin page must not wait. Prefer _schedule_done_seals."""
-
-    _schedule_done_seals(keys)
-
-
-def _read_done_hours(con, keys: list[str]) -> dict[str, tuple[int, int]]:
-    if not keys:
-        return {}
-    found = {}
-    for bucket, tasks, chars in _fetch(
-        con,
-        """SELECT bucket, tasks, chars FROM queue_done_bucket
-           WHERE bucket >= ? AND bucket <= ?""",
-        (keys[0], keys[-1]),
-    ):
-        found[str(bucket)] = (_num(tasks), _num(chars))
-    return found
-
-
-def _live_done_map(con, start: datetime, end: datetime, *, inclusive_end: bool) -> dict[str, tuple[int, int]]:
-    found: dict[str, tuple[int, int]] = {}
-    for slot_key, count, total in _fold_done_range(con, start, end, inclusive_end=inclusive_end):
-        key = str(slot_key or "")
-        if not key:
-            continue
-        tasks, chars = found.get(key, (0, 0))
-        found[key] = (tasks + _num(count), chars + _num(total))
-    return found
-
-
 def _covering_hour_keys(start: datetime, end: datetime) -> list[str]:
     """Shanghai hours that overlap the window, including a clipped first or last hour."""
 
@@ -914,30 +883,6 @@ def _folded_done(con, span: str, start: datetime, end: datetime, grain: str, *, 
     done_tasks = sum(task_counts.values()) + untimed_tasks
     done_chars = sum(char_counts.values()) + untimed_chars
     return series, untimed_tasks, untimed_chars, done_tasks, done_chars
-
-
-def _sealed_keys(con, keys: list[str]) -> set[str]:
-    if not keys:
-        return set()
-    return {
-        str(row[0])
-        for row in _fetch(
-            con,
-            "SELECT bucket FROM queue_done_seal WHERE bucket >= ? AND bucket <= ?",
-            (keys[0], keys[-1]),
-        )
-    }
-
-
-def _closed_keys_for(span: str, moment: datetime) -> list[str]:
-    from rogmem.engine import db
-
-    end = moment.astimezone(timezone.utc)
-    chosen = span if span in SPANS else "24h"
-    con = db()
-    earliest = _earliest(con) if chosen == "all" else None
-    start, _grain = span_bounds(chosen, moment, earliest)
-    return closed_hour_keys(start, end)
 
 
 def view(span: str = "24h", tab: str = "all", page: int = 1, now: datetime | None = None, *, sync: bool = True) -> dict:

@@ -24,6 +24,29 @@ def _home(tmp_path: Path) -> Path:
     return home
 
 
+def test_a_hook_named_rogmem_does_not_hide_the_plugin(tmp_path, monkeypatch):
+    script = tmp_path / "rogmem.py"
+    script.write_text("# hook\n", encoding="utf-8")
+    monkeypatch.setattr(sys, "argv", [str(script)])
+    sys.path.insert(0, str(tmp_path))
+    from rogmem.host_hook import _reveal_plugin
+
+    _reveal_plugin(script)
+    assert all(not entry or Path(entry).resolve() != tmp_path.resolve() for entry in sys.path)
+    import rogmem.skill_hub
+
+    assert Path(rogmem.skill_hub.__file__).name == "skill_hub.py"
+
+
+def test_the_installed_hook_uses_the_plugin_interpreter(tmp_path):
+    from installer.rogmem_installer import _hook_interpreter
+
+    home = _home(tmp_path)
+    write_configs(home, "http://127.0.0.1:18780", programs=["Cursor"])
+    first = (home / ".cursor" / "hooks" / "rogmem.py").read_text(encoding="utf-8").splitlines()[0]
+    assert first == "#!" + _hook_interpreter()
+
+
 def test_no_selection_means_every_detected_host(tmp_path):
     home = _home(tmp_path)
     assert chosen_hosts(home, None) == ["Cursor", "Hermes", "Codex"]

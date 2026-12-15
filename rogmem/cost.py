@@ -1174,18 +1174,6 @@ def _piece_from_group(row: sqlite3.Row, prices, rate) -> dict:
     return piece
 
 
-def _kept(call: Call, start: datetime, end: datetime, worker: str, model: str) -> bool:
-    if call.at < start or call.at > end:
-        return False
-    if worker and call.worker != worker:
-        return False
-    if model:
-        provider, _, name = model.partition("\t")
-        if call.provider_id != provider or call.model != name:
-            return False
-    return True
-
-
 def _add(call: Call, prices, rate, into: dict) -> None:
     if call.input_tokens is None and call.output_tokens is None:
         into["bare"] += 1

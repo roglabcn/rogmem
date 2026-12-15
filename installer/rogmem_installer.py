@@ -582,11 +582,6 @@ def inspect_hosts(home: Path, allow_real: bool = False) -> list[dict]:
     return out
 
 
-def hosts_for_report(home: Path, base_url: str) -> list[dict]:
-    """What the installer reports. A listed but unwritten diff is 待确认."""
-    return preview_hosts(home, base_url)
-
-
 def preview_hosts(home: Path, base_url: str) -> list[dict]:
     """List hosts. A found host with an unwritten diff is 待确认, not 已发现未接入."""
     rows = inspect_hosts(home)
@@ -937,8 +932,16 @@ def _hook_source() -> Path:
 
 
 def _install_hook_script(dest: Path) -> None:
+    """Write the hook so the host runs it with the interpreter that holds the plugin.
+
+    On POSIX the kernel uses the shebang. ``env python3`` is whichever Python is first
+    on PATH, and that one often does not have the plugin just installed. The hook
+    imports that plugin, so the shebang names the same interpreter the installer used.
+    """
     dest.parent.mkdir(parents=True, exist_ok=True)
-    dest.write_text(_hook_source().read_text(encoding="utf-8"), encoding="utf-8")
+    text = _hook_source().read_text(encoding="utf-8")
+    body = text.split("\n", 1)[1] if text.startswith("#!") else text
+    dest.write_text(f"#!{_hook_interpreter()}\n{body}", encoding="utf-8")
     dest.chmod(0o755)
 
 
@@ -955,7 +958,7 @@ HOOK_TIMEOUT = 10
 
 
 def _hook_interpreter() -> str:
-    """The interpreter that runs the hook. The hook is stdlib-only, so a venv adds nothing but a way to break."""
+    """The interpreter that has the plugin. A venv's base is that interpreter; PATH's python3 is not."""
     import sys
 
     for candidate in (getattr(sys, "_base_executable", "") or "", sys.executable or ""):
@@ -1591,6 +1594,12 @@ def refresh_host_bundle(home: Path, programs: list[str] | None = None, allow_rea
         plugin.record_installed(Path(home), selected, _hook_interpreter())
     except OSError:
         pass
+    try:
+        from rogmem.skill_hub import ensure
+
+        ensure(Path(home))
+    except OSError:
+        pass
     return {
         "ok": True,
         "refused": "",
@@ -2169,6 +2178,104 @@ def _core_parts(body: bytes | None, headers: dict[str, str]) -> tuple[str, str, 
     return device, project, budget, before
 
 
+def _rpc_id(body: bytes | None):
+    """The id on this JSON-RPC call. Missing means there is nothing to stamp."""
+    try:
+        obj = json.loads((body or b"").decode("utf-8"))
+    except (ValueError, UnicodeDecodeError, AttributeError, TypeError):
+        return None
+    if isinstance(obj, dict) and "id" in obj:
+        return obj["id"]
+    return None
+
+
+def _stamp_rpc_id(obj, request_id):
+    """Only the envelope id changes. Text inside the packet is not a call id."""
+    if not isinstance(obj, dict) or "jsonrpc" not in obj or "id" not in obj:
+        return obj, False
+    if obj["id"] == request_id:
+        return obj, False
+    stamped = dict(obj)
+    stamped["id"] = request_id
+    return stamped, True
+
+
+def _stamp_rpc_body(body: bytes, request_id) -> bytes:
+    try:
+        text = body.decode("utf-8")
+    except UnicodeDecodeError:
+        return body
+    stripped = text.lstrip()
+    if stripped.startswith("{") or stripped.startswith("["):
+        try:
+            obj = json.loads(text)
+        except ValueError:
+            return body
+        if isinstance(obj, list):
+            changed = False
+            stamped_items = []
+            for item in obj:
+                new, did = _stamp_rpc_id(item, request_id)
+                changed = changed or did
+                stamped_items.append(new)
+            if not changed:
+                return body
+            return json.dumps(stamped_items, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        new, did = _stamp_rpc_id(obj, request_id)
+        if not did:
+            return body
+        return json.dumps(new, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    changed = False
+    lines: list[str] = []
+    for line in text.splitlines(keepends=True):
+        core = line[:-2] if line.endswith("\r\n") else line[:-1] if line.endswith("\n") else line
+        nl = line[len(core) :]
+        if core.startswith("data:"):
+            try:
+                obj = json.loads(core[5:].strip())
+            except ValueError:
+                lines.append(line)
+                continue
+            new, did = _stamp_rpc_id(obj, request_id)
+            if did:
+                changed = True
+                payload = json.dumps(new, ensure_ascii=False, separators=(",", ":"))
+                gap = " " if core.startswith("data: ") else ""
+                lines.append(f"data:{gap}{payload}{nl}")
+                continue
+        lines.append(line)
+    if not changed:
+        return body
+    return "".join(lines).encode("utf-8")
+
+
+def _retarget_response(raw: bytes, request_id) -> bytes:
+    """Serve one cached opening to this caller.
+
+    The packet is the same. The JSON-RPC id is not: a warm-up uses id 1, and a
+    host call uses its own. Replaying the old id makes that host wait until it
+    gives up.
+    """
+    if request_id is None or not raw:
+        return raw
+    split = raw.find(b"\r\n\r\n")
+    if split < 0:
+        return raw
+    head, body = raw[:split], raw[split + 4 :]
+    new_body = _stamp_rpc_body(body, request_id)
+    if new_body == body:
+        return raw
+    lines = head.decode("latin-1", errors="replace").split("\r\n")
+    replaced = False
+    for index, line in enumerate(lines):
+        if line.lower().startswith("content-length:"):
+            lines[index] = f"Content-Length: {len(new_body)}"
+            replaced = True
+    if not replaced:
+        lines.append(f"Content-Length: {len(new_body)}")
+    return "\r\n".join(lines).encode("latin-1") + b"\r\n\r\n" + new_body
+
+
 def _opening_request(project: str) -> bytes:
     arguments: dict[str, str] = {}
     if project:
@@ -2386,31 +2493,6 @@ class _Proxy(BaseHTTPRequestHandler):
                 _binding_snapshot = (now, found)
         return found
 
-    def _open_upstream(self):
-        """Dial this hub. A binding that once answered is a cache; a failed dial leaves the entrance in place."""
-        last: BaseException | None = None
-        for origin, target, cached in self._places():
-            try:
-                return self._dial(origin, target)
-            except Exception as exc:
-                last = exc
-                if cached:
-                    self._forget_cache(origin)
-        found = self._another_binding()
-        if found:
-            try:
-                opened = self._dial(found, 0)
-            except Exception:
-                if last is not None:
-                    raise last
-                raise
-            with _origin_lock:
-                type(self).cached_origin = found
-            return opened
-        if last is not None:
-            raise last
-        raise OSError("没有找到这份中枢")
-
     def _copy_hop(self, origin: str, target: int, cached: bool, body: bytes | None, headers: dict[str, str]) -> None:
         """Stream one hop. A shortcut that accepts and stays silent is not a live door."""
         upstream, host_header = self._dial(origin, target)
@@ -2587,22 +2669,27 @@ class _Proxy(BaseHTTPRequestHandler):
         _device, project, _budget, before = _core_parts(body, headers)
         _note_opening_project(project)
         key = self._core_key(body, headers)
+        request_id = _rpc_id(body)
+
+        def deliver(raw: bytes) -> None:
+            self._write_bytes(_retarget_response(raw, request_id))
+
         fresh = _core_cached(key)
         if fresh is not None:
-            self._write_bytes(fresh)
+            deliver(fresh)
             return
         retained = _core_lookup(key, fresh_only=False)
         if retained is not None and before == "":
             self._schedule_refresh(key, body, headers)
             try:
-                self._write_bytes(retained)
+                deliver(retained)
             except Exception:
                 return
             return
         owner, event = _claim_fetch(key)
         raw = self._finish_fetch(key, event, body, headers) if owner else _wait_fetch(key, event)
         try:
-            self._write_bytes(raw)
+            deliver(raw)
         except Exception:
             return
 
@@ -2647,6 +2734,16 @@ class _Proxy(BaseHTTPRequestHandler):
 
     def do_POST(self):  # noqa: N802
         self._forward()
+
+    def __getattr__(self, name):
+        """A verb this door does not answer itself is still the hub's request.
+
+        The method travels with the request. A closed list of GET and POST
+        drops every later hub call that writes, including the skill catalog.
+        """
+        if name.startswith("do_"):
+            return self._forward
+        raise AttributeError(name)
 
     def log_message(self, fmt, *args):
         return
@@ -3751,17 +3848,6 @@ def _strip_mcp_server(lines: list[str], name: str) -> list[str]:
     return lines[: start + 1] + kept + lines[end:]
 
 
-def _hermes_config_paths(root: Path) -> list[Path]:
-    paths = []
-    main = root / "config.yaml"
-    if main.is_file():
-        paths.append(main)
-    profiles = root / "profiles"
-    if profiles.is_dir():
-        paths.extend(sorted(path for path in profiles.glob("*/config.yaml") if path.is_file()))
-    return paths
-
-
 def _retire_other_memory_accounts(root: Path, keep: str = "rogmem") -> None:
     """One Hermes home has one memory account.
 
@@ -3876,4 +3962,10 @@ def write_configs(home: Path, base_url: str, token: str = "", programs: list[str
         _install_hermes_memory(home, url, supplied, device_id)
     install_global_rules(home, allow_real=allow_real, programs=chosen)
     install_host_hooks(home, programs=chosen, allow_real=allow_real)
+    try:
+        from rogmem.skill_hub import ensure
+
+        ensure(home)
+    except OSError:
+        pass
     return written

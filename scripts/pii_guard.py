@@ -50,6 +50,26 @@ _PATTERNS = (
 
 _MAIL = re.compile(r"(?i)[a-z0-9._%+-]+@([a-z0-9.-]+\.[a-z]{2,})")
 
+# Third-party blobs and binaries are not where personal values are committed.
+# Reading them as UTF-8 invents mailbox-shaped noise (mp3 frames, minified JS).
+_SKIP_PREFIXES = (
+    "rogmem/vendor/",
+)
+_BINARY_SUFFIXES = (
+    ".mp3",
+    ".png",
+    ".jpg",
+    ".jpeg",
+    ".gif",
+    ".webp",
+    ".ico",
+    ".pdf",
+    ".wasm",
+    ".whl",
+    ".gz",
+    ".zip",
+)
+
 
 def private_needles() -> tuple[str, ...]:
     """Site values handed in for one run through ROGMEM_PRIVATE_NEEDLES."""
@@ -65,6 +85,20 @@ def _tracked(root: Path) -> list[str]:
         capture_output=True,
     )
     return [raw.decode() for raw in result.stdout.split(b"\0") if raw]
+
+
+def _skip(rel: str, path: Path) -> bool:
+    norm = rel.replace("\\", "/")
+    if any(norm.startswith(prefix) for prefix in _SKIP_PREFIXES):
+        return True
+    lower = norm.lower()
+    if any(lower.endswith(suffix) for suffix in _BINARY_SUFFIXES):
+        return True
+    try:
+        chunk = path.read_bytes()[:8192]
+    except OSError:
+        return True
+    return b"\0" in chunk
 
 
 def _read(path: Path) -> str:
@@ -101,7 +135,10 @@ def violations(root: Path | None = None) -> list[str]:
     needles = private_needles()
     problems: list[str] = []
     for rel in sorted(_tracked(root)):
-        kinds = scan_text(_read(root / rel), needles)
+        path = root / rel
+        if _skip(rel, path):
+            continue
+        kinds = scan_text(_read(path), needles)
         if kinds:
             problems.append(f"{rel}: {'/'.join(kinds)}")
     return problems

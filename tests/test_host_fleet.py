@@ -198,6 +198,65 @@ def test_fleet_lists_every_device_and_marks_only_the_viewer(tmp_path, monkeypatc
     assert engine.db().execute("SELECT status FROM agents WHERE id=?", (stopped,)).fetchone()["status"] == "启用"
 
 
+def test_an_unclaimed_host_can_be_refused_and_leaves_the_list(tmp_path, monkeypatch):
+    engine = _open(tmp_path, monkeypatch)
+    pending, public = _apply(engine, "dev-p", "南窗", "Hermes")
+    waiting, waiting_public = _apply(engine, "dev-w", "北窗", "Codex")
+    assert engine.enroll_approve(waiting)["ok"]
+    bound, _bound_public = _claim(engine, "dev-b", "东窗", "Cursor")
+    stopped, _stopped_public = _claim(engine, "dev-s", "西窗", "Trae")
+    engine.disable_agent(stopped)
+
+    from rogmem.ui import hosts_page
+
+    page = hosts_page([], engine.list_connected_hosts(), {})
+    pending_row = page.split("data-device-id='dev-p'", 1)[1].split("</tr>", 1)[0]
+    waiting_row = page.split("data-device-id='dev-w'", 1)[1].split("</tr>", 1)[0]
+    bound_row = page.split("data-device-id='dev-b'", 1)[1].split("</tr>", 1)[0]
+    stopped_row = page.split("data-device-id='dev-s'", 1)[1].split("</tr>", 1)[0]
+    assert "拒绝授权" in pending_row and "确认拒绝" in pending_row
+    assert f"/admin/api/agents/{pending}/reject" in pending_row
+    assert f'onclick=\'post("/admin/api/agents/{pending}/reject"' not in pending_row
+    assert "确定拒绝「南窗 · Hermes」的授权？只拒绝这一次申请，这一行会从列表去掉。以后这个宿主再来申请，还会出现在列表里，可以再通过。" in pending_row
+    assert "会保持已拒绝" not in page and "不会新开一条" not in page
+    assert "通过授权" in pending_row
+    assert "拒绝授权" in waiting_row and "等待领取" in waiting_row
+    assert "/reject" not in bound_row and "/reject" not in stopped_row
+    assert "取消" in page
+
+    refused = engine.reject_agent(pending)
+    assert refused == {"ok": True}
+    assert engine.db().execute("SELECT id FROM agents WHERE id=?", (pending,)).fetchone() is None
+    assert engine.enroll_claim(public)["ok"] is False
+    assert engine.reject_agent(pending) == {"ok": False, "error": "没有这一条"}
+    assert engine.reject_agent(waiting)["ok"] is True
+    assert engine.db().execute("SELECT id FROM agents WHERE id=?", (waiting,)).fetchone() is None
+    assert engine.enroll_claim(waiting_public)["ok"] is False
+    kept = engine.reject_agent(bound)
+    assert kept["ok"] is False and kept["error"] == "已经领过钥匙的只能停用"
+    assert engine.db().execute("SELECT status FROM agents WHERE id=?", (bound,)).fetchone()["status"] == "启用"
+    assert engine.reject_agent(stopped)["ok"] is False
+    assert engine.db().execute("SELECT status FROM agents WHERE id=?", (stopped,)).fetchone()["status"] == "停用"
+    assert engine.reject_agent("missing") == {"ok": False, "error": "没有这一条"}
+    assert engine.db().execute("SELECT id FROM agents WHERE status='已拒绝'").fetchone() is None
+
+    listed = {item["id"] for item in engine.list_connected_hosts()["rows"]}
+    assert pending not in listed and waiting not in listed
+    assert bound in listed and stopped in listed
+
+    again = engine.enroll_apply("dev-p", "南窗", "Hermes", public)
+    assert again["ok"] is True and again["status"] == "待放行" and again["duplicate"] is False
+    assert again["id"] != pending
+    returned = {item["id"]: item for item in engine.list_connected_hosts()["rows"]}
+    assert returned[again["id"]]["status"] == "待放行"
+    assert returned[again["id"]]["program"] == "Hermes"
+    back = hosts_page([], engine.list_connected_hosts(), {})
+    back_row = back.split("data-device-id='dev-p'", 1)[1].split("</tr>", 1)[0]
+    assert f"/admin/api/agents/{again['id']}/approve" in back_row
+    assert "通过授权" in back_row
+    assert engine.enroll_approve(again["id"])["ok"] is True
+
+
 def test_a_core_read_is_counted_through_the_tool(tmp_path, monkeypatch):
     """core 走 run_in_executor，那条线程没有请求上下文；计数必须仍在工具这一层发出，
     否则宿主列表里每次开场都要读的核心记忆一次都不会被记上。"""
@@ -299,7 +358,7 @@ def test_host_management_offers_a_plugin_update_prompt(tmp_path, monkeypatch):
     page = hosts_page([], {"rows": [], "facets": {"devices": [], "agents": []}, "viewer_known": False}, {})
     assert 'id="update-hosts"' in page
     assert 'id="update-hosts-note"' in page
-    assert 'id="update-hosts-modal"' in page
+    assert page.count('id="update-hosts-modal"') == 1
     # 右对齐组：更新宿主插件在添加宿主左侧（row-end 挂在前者）
     assert (
         '<button type="button" id="update-hosts" class="quiet row-end">更新宿主插件</button>\n'
@@ -797,6 +856,76 @@ def test_forward_relays_the_hub_response_unchanged():
     request = seen["request"].decode("iso-8859-1")
     assert "Content-Type: application/json" in request
     assert "Accept: application/json, text/event-stream" in request
+
+
+def test_the_door_forwards_a_write_it_does_not_implement():
+    """The skill catalog writes with PUT. A door that only speaks GET and POST never delivers it."""
+    import socket
+
+    from installer.rogmem_installer import forward
+
+    payload = b'{"ok":true}'
+    upstream_response = (
+        b"HTTP/1.1 200 OK\r\n"
+        b"content-type: application/json\r\n"
+        b"content-length: " + str(len(payload)).encode() + b"\r\n"
+        b"\r\n" + payload
+    )
+    seen = {}
+
+    def serve(conn: socket.socket) -> None:
+        buf = b""
+        while b"\r\n\r\n" not in buf:
+            piece = conn.recv(4096)
+            if not piece:
+                break
+            buf += piece
+        seen["request"] = buf
+        conn.sendall(upstream_response)
+        conn.close()
+
+    gate = threading.Event()
+
+    def accept() -> None:
+        server = socket.socket()
+        server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        server.bind(("127.0.0.1", 0))
+        server.listen(1)
+        seen["port"] = server.getsockname()[1]
+        gate.set()
+        conn, _addr = server.accept()
+        try:
+            serve(conn)
+        finally:
+            server.close()
+
+    threading.Thread(target=accept, daemon=True).start()
+    assert gate.wait(2)
+    listen = _free_port()
+    proxy = forward(listen, seen["port"])
+    try:
+        client = socket.create_connection(("127.0.0.1", listen), timeout=3)
+        body = b'{"id":"deploy-space"}'
+        client.sendall(
+            b"PUT /skills/pack/deploy-space HTTP/1.1\r\n"
+            b"Host: 127.0.0.1\r\n"
+            b"Content-Type: application/json\r\n"
+            b"Content-Length: " + str(len(body)).encode() + b"\r\n"
+            b"Connection: close\r\n"
+            b"\r\n" + body
+        )
+        raw = b""
+        while True:
+            chunk = client.recv(65536)
+            if not chunk:
+                break
+            raw += chunk
+        client.close()
+    finally:
+        proxy.shutdown()
+    assert raw == upstream_response
+    request = seen["request"].decode("iso-8859-1")
+    assert request.startswith("PUT /skills/pack/deploy-space ")
 
 
 def test_a_private_address_is_the_computer_that_proved_it(tmp_path, monkeypatch):

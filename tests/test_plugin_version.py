@@ -433,6 +433,136 @@ def test_a_server_only_release_keeps_the_plugin_version(tmp_path, monkeypatch):
     monkeypatch.setattr(plugin, "_cached", None)
 
 
+def _enable(engine, device_id: str, name: str, program: str) -> str:
+    from rogmem import crypto
+
+    public = crypto.b64encode(crypto.new_keypair()[1])
+    applied = engine.enroll_apply(device_id, name, program, public)
+    assert applied["ok"]
+    assert engine.enroll_approve(applied["id"])["ok"]
+    assert engine.enroll_claim(public)["ok"]
+    return applied["id"]
+
+
+def _stamp_plugins(engine, monkeypatch, versions: dict[str, str]) -> None:
+    monkeypatch.setenv("ROGMEM_RELEASE", "DEV")
+    engine._PLUGIN_LEDGER = dict(versions)
+
+
+def test_the_nav_marks_only_this_computers_plugin_when_the_hook_is_behind(tmp_path, monkeypatch):
+    """The mark sits before the version, and only for the computer opening the page."""
+    from rogmem import engine
+    from rogmem.ui import VIEWER, page
+
+    monkeypatch.setenv("ROGMEM_DATA", str(tmp_path))
+    monkeypatch.setenv("ROGMEM_SCAN", str(tmp_path / "scan"))
+    monkeypatch.setenv("ROGMEM_EMBED", "off")
+    monkeypatch.setenv("ROGMEM_NO_PASSWORD", "1")
+    engine.connect(tmp_path, tmp_path / "scan")
+    local = _enable(engine, "dev-here", "这台", "Cursor")
+    other = _enable(engine, "dev-there", "那台", "Hermes")
+    behind = f"{plugin.SERIES}.000000000000"
+    engine.db().execute("UPDATE agents SET plugin_version=? WHERE id=?", (behind, local))
+    engine.db().execute("UPDATE agents SET plugin_version=? WHERE id=?", (plugin.version(), other))
+    engine.db().commit()
+    _stamp_plugins(engine, monkeypatch, {behind: "2611220948", plugin.version(): "2611221408"})
+
+    quiet = page("结晶记忆", "crystals", "<p>demo</p>")
+    assert 'id="nav-plugin-update"' not in quiet.split("</header>", 1)[0]
+    assert engine.viewing_plugin_gap("", "") is None
+    assert engine.viewing_plugin_gap("dev-there", "") is None
+
+    token = VIEWER.set(("dev-here", ""))
+    try:
+        html = page("结晶记忆", "crystals", "<p>demo</p>")
+    finally:
+        VIEWER.reset(token)
+    header = html.split("<header>", 1)[1].split("</header>", 1)[0]
+    assert 'id="nav-plugin-update"' in header
+    assert header.index('id="nav-plugin-update"') < header.index('class="ver"')
+    assert 'class="ver-slot"' in header
+    button = header.split('id="nav-plugin-update"', 1)[1].split(">", 1)[0]
+    assert "P-V1-2611220948-DEV" in button and "P-V1-2611221408-DEV" in button
+    assert behind not in button
+    assert html.count('id="update-hosts-modal"') == 1
+    assert html.count('id="update-hosts-title"') == 1
+    script = html.split('id="plugin-update-script"', 1)[1].split("</script>", 1)[0]
+    assert "updateButton.onclick = openPluginUpdate" in script
+    assert "navButton.onclick = openPluginUpdate" in script
+    assert "/client/whoami" in script
+    assert "targetAddressSpace" in script
+    assert "/admin/api/plugin-gap?plugin=" in script
+    close = script.split("updateClose.onclick = function () {", 1)[1].split("};", 1)[0]
+    assert close.strip() == "updateModal.hidden = true;"
+    assert "fetch(" not in close
+    assert "python -m rogmem plugin update" in html
+
+    engine.db().execute("UPDATE agents SET plugin_version=? WHERE id=?", (plugin.version(), local))
+    engine.db().execute("UPDATE agents SET plugin_version=? WHERE id=?", (behind, other))
+    engine.db().commit()
+    assert engine.viewing_plugin_gap("dev-here", "") is None
+    token = VIEWER.set(("dev-here", ""))
+    try:
+        current = page("结晶记忆", "crystals", "<p>demo</p>")
+    finally:
+        VIEWER.reset(token)
+    assert 'id="nav-plugin-update"' not in current.split("</header>", 1)[0]
+    assert current.count('id="update-hosts-modal"') == 1
+
+    engine.db().execute("UPDATE agents SET plugin_version='' WHERE id=?", (local,))
+    engine.db().commit()
+    assert engine.viewing_plugin_gap("dev-here", "") is None
+
+    engine.db().execute(
+        "UPDATE agents SET plugin_version=? WHERE id=?",
+        ("1.000000000000", local),
+    )
+    engine.db().commit()
+    _stamp_plugins(engine, monkeypatch, {"1.000000000000": "2611220900", plugin.version(): "2611221408"})
+    gap = engine.viewing_plugin_gap("dev-here", "")
+    assert gap["status"] == "incompatible"
+    assert gap["reported_label"] == "P-V1-2611220900-DEV"
+    assert gap["latest_label"] == "P-V1-2611221408-DEV"
+
+    engine.disable_agent(local)
+    engine.db().execute("UPDATE agents SET plugin_version=? WHERE id=?", (behind, local))
+    engine.db().commit()
+    assert engine.viewing_plugin_gap("dev-here", "") is None
+
+
+
+def test_plugin_gap_for_report_and_loopback_probe_contract(monkeypatch, tmp_path):
+    """Unknown viewer stays empty on the server; loopback whoami is how the page proves itself."""
+    from rogmem import engine, plugin
+    from rogmem.ui import _LOCAL_INSTALLER, page
+
+    monkeypatch.setenv("ROGMEM_DATA", str(tmp_path))
+    monkeypatch.setenv("ROGMEM_SCAN", str(tmp_path / "scan"))
+    monkeypatch.setenv("ROGMEM_EMBED", "off")
+    monkeypatch.setenv("ROGMEM_NO_PASSWORD", "1")
+    engine.connect(tmp_path, tmp_path / "scan")
+    behind = f"{plugin.SERIES}.000000000000"
+    _stamp_plugins(engine, monkeypatch, {behind: "2611220948", plugin.version(): "2611221408"})
+
+    assert engine.plugin_gap_for_report("") is None
+    assert engine.plugin_gap_for_report(plugin.version()) is None
+    gap = engine.plugin_gap_for_report(behind)
+    assert gap["status"] == "outdated"
+    assert gap["reported_label"] == "P-V1-2611220948-DEV"
+    assert gap["latest_label"] == "P-V1-2611221408-DEV"
+    assert engine.viewing_plugin_gap("", "") is None
+
+    quiet = page("结晶记忆", "crystals", "<p>demo</p>")
+    header = quiet.split("<header>", 1)[1].split("</header>", 1)[0]
+    assert 'id="nav-plugin-update"' not in header
+    script = quiet.split('id="plugin-update-script"', 1)[1].split("</script>", 1)[0]
+    assert "/client/whoami" in script
+    assert "targetAddressSpace" in script
+    assert "/admin/api/plugin-gap?plugin=" in script
+    assert _LOCAL_INSTALLER in script
+    assert "note_door_presence" not in quiet
+
+
 def test_a_door_already_on_this_plugin_is_left_alone(monkeypatch, tmp_path):
     from rogmem import plugin_cli
 

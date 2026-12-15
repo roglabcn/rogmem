@@ -24,12 +24,22 @@ from rogmem import auth, cost, document_view, engine, file_preview, rate_limit, 
 from rogmem.version import product_version
 
 mcp = FastMCP("rogmem", stateless_http=True, json_response=True, host="0.0.0.0")
-# Core and the door check do not use the default pool. A stuck opening read must not be what /healthz waits on.
-_TOOL_POOL = concurrent.futures.ThreadPoolExecutor(max_workers=4, thread_name_prefix="rogmem-tool")
+# Memory tools and core stay off the pool that renders admin pages. A stuck
+# opening read must not be what /healthz waits on, and a page build must not
+# be what a tool call waits on.
+_TOOL_POOL = concurrent.futures.ThreadPoolExecutor(max_workers=8, thread_name_prefix="rogmem-tool")
 _GATE_POOL = concurrent.futures.ThreadPoolExecutor(max_workers=2, thread_name_prefix="rogmem-gate")
 # One library-wide layout. It stays off the shared pool that reads every other admin page.
 _GRAPH_POOL = concurrent.futures.ThreadPoolExecutor(max_workers=1, thread_name_prefix="rogmem-graph")
 _CORE_DEADLINE = 8
+# A caller gives up at the deadline. The read may finish after that and become the next answer.
+# It must not keep a lane longer than the door is willing to wait for one fetch.
+_CORE_WORKER_BUDGET = 30.0
+_CORE_FRESH = 180.0
+_CORE_RETAIN = 7 * 24 * 3600.0
+_core_state_lock = threading.Lock()
+_core_flights: dict[tuple, concurrent.futures.Future] = {}
+_core_kept: dict[tuple, tuple[float, str]] = {}
 _COOKIE = "rogmem_admin"
 CURRENT = contextvars.ContextVar("agent", default=None)
 # The plugin version the calling host sent. Empty means an old plugin, or a call that is not a hook.
@@ -170,13 +180,6 @@ def _viewing_computer(request: Request) -> tuple[str, str]:
 def _requested_device_name(request: Request, extra: str = "") -> str:
     header = (request.headers.get("x-rogmem-device-name") or "").strip()
     return engine.resolve_device_name(header or extra or None)
-
-
-def _bearer(request: Request):
-    header = request.headers.get("authorization", "")
-    if not header.startswith("Bearer "):
-        return None
-    return engine.agent_by_token(header[7:], _device(request))
 
 
 def _mark_channel(response: Response) -> Response:
@@ -910,6 +913,164 @@ def _crystal_page(request: Request, cid: str) -> Response:
     )
 
 
+def _skill_device() -> str:
+    agent = CURRENT.get()
+    if agent is None:
+        return ""
+    return str(agent["device_id"] or "")
+
+
+@mcp.custom_route("/skills/index", methods=["GET"])
+async def skills_index(_request: Request) -> Response:
+    from rogmem import skill_store
+
+    rows = await asyncio.to_thread(_skills_index)
+    return JSONResponse({"ok": True, "skills": rows})
+
+
+def _skills_index() -> list:
+    from rogmem import skill_store
+
+    skill_store.ensure(engine.db())
+    return skill_store.index(engine.db())
+
+
+@mcp.custom_route("/skills/pack/{skill_id}", methods=["GET"])
+async def skills_get(request: Request) -> Response:
+    skill_id = request.path_params["skill_id"]
+    packed = await asyncio.to_thread(_skills_get, skill_id)
+    if packed is None:
+        return JSONResponse({"ok": False, "error": "没有这份技能"}, status_code=404)
+    return JSONResponse(packed)
+
+
+def _skills_get(skill_id: str):
+    from rogmem import skill_hub, skill_store
+
+    if skill_hub.slug(skill_id) != skill_id:
+        return None
+    skill_store.ensure(engine.db())
+    return skill_store.pack(engine.db(), skill_id)
+
+
+@mcp.custom_route("/skills/pack/{skill_id}", methods=["PUT"])
+async def skills_put(request: Request) -> Response:
+    skill_id = request.path_params["skill_id"]
+    try:
+        payload = await request.json()
+    except Exception:
+        payload = {}
+    if not isinstance(payload, dict):
+        payload = {}
+    payload = {**payload, "id": payload.get("id") or skill_id}
+    result = await asyncio.to_thread(_skills_put, payload)
+    status = 200 if result.get("ok") else 400
+    return JSONResponse(result, status_code=status)
+
+
+def _skills_put(payload: dict) -> dict:
+    from rogmem import skill_store
+
+    device = _skill_device()
+    skill_store.ensure(engine.db())
+    return skill_store.accept(engine.db(), payload, device)
+
+
+@mcp.custom_route("/skills/uses", methods=["POST"])
+async def skills_uses(request: Request) -> Response:
+    agent = CURRENT.get()
+    if agent is None:
+        return JSONResponse({"error": "未授权"}, status_code=401)
+    try:
+        payload = await request.json()
+    except Exception:
+        payload = None
+    items = payload.get("uses") if isinstance(payload, dict) else None
+    if not isinstance(items, list):
+        return JSONResponse({"ok": False, "error": "没有调用"}, status_code=400)
+    result = await asyncio.to_thread(_record_skill_uses, agent, items)
+    return JSONResponse(result)
+
+
+def _record_skill_uses(agent, items) -> dict:
+    from rogmem import skill_store
+
+    skill_store.ensure(engine.db())
+    return skill_store.record_uses(engine.db(), agent, items, source="hint")
+
+
+@mcp.custom_route("/admin/skills", methods=["GET"])
+async def admin_skills(request: Request) -> Response:
+    denied = _guard(request)
+    if denied:
+        return denied
+    sort = request.query_params.get("sort", "")
+    order = request.query_params.get("order", "")
+    q = request.query_params.get("q", "")
+    status = request.query_params.get("status", "")
+    page = await asyncio.to_thread(_admin_skills_page, sort, order, q, status)
+    return HTMLResponse(page)
+
+
+@mcp.custom_route("/admin/api/skills/enabled", methods=["POST"])
+async def admin_skills_enabled(request: Request) -> Response:
+    denied = _guard(request)
+    if denied:
+        return denied
+    try:
+        data = await request.json()
+    except Exception:
+        data = None
+    if not isinstance(data, dict) or not isinstance(data.get("ids"), list) or not isinstance(data.get("enabled"), bool):
+        return JSONResponse({"error": "没有提交"}, status_code=400)
+    if not data["ids"]:
+        return JSONResponse({"error": "没有勾选"}, status_code=400)
+    result = await asyncio.to_thread(_set_skills_enabled, data["ids"], data["enabled"])
+    if not result["updated"]:
+        return JSONResponse({"error": "没有这些技能"}, status_code=400)
+    return JSONResponse(result)
+
+
+def _set_skills_enabled(ids: list, enabled: bool) -> dict:
+    from rogmem import skill_store
+
+    skill_store.ensure(engine.db())
+    return skill_store.set_enabled(engine.db(), ids, enabled)
+
+
+def _device_names_by_id(con) -> dict[str, str]:
+    """The name set for each computer. An enabled host's name wins over an older one."""
+    rows = con.execute(
+        """SELECT device_id, device_name
+           FROM agents
+           WHERE TRIM(IFNULL(device_id, '')) != ''
+             AND TRIM(IFNULL(device_name, '')) != ''
+           ORDER BY CASE status WHEN '启用' THEN 0 ELSE 1 END,
+                    COALESCE(connected_at, created_at, '') DESC,
+                    device_name"""
+    ).fetchall()
+    chosen: dict[str, str] = {}
+    for row in rows:
+        device_id = str(row["device_id"] or "").strip()
+        if device_id and device_id not in chosen:
+            chosen[device_id] = str(row["device_name"] or "")
+    return chosen
+
+
+def _admin_skills_page(sort: str = "", order: str = "", q: str = "", status: str = "") -> str:
+    from rogmem import skill_store
+
+    skill_store.ensure(engine.db())
+    con = engine.db()
+    names = _device_names_by_id(con)
+    rows = skill_store.index(con)
+    usage = skill_store.usage_summary(con)
+    for row in rows:
+        row["device_name"] = names.get(str(row.get("device_id") or "").strip(), "")
+        row["usage"] = usage.get(str(row.get("id") or ""))
+    return ui.skills_page(rows, sort=sort, order=order, q=q, status=status)
+
+
 @mcp.custom_route("/admin/hosts", methods=["GET"])
 async def admin_hosts(request: Request) -> Response:
     denied = _guard(request)
@@ -1034,6 +1195,18 @@ async def host_presence(request: Request) -> Response:
     peer = request.client.host if request.client is not None else ""
     engine.note_viewer_peer(device, peer)
     return JSONResponse({"ok": True})
+
+
+@mcp.custom_route("/admin/api/plugin-gap", methods=["GET"])
+async def admin_plugin_gap(request: Request) -> Response:
+    """Is one reported plugin id behind. Used by the page after loopback whoami."""
+    if not _admin_ok(request):
+        return JSONResponse({"error": "未登录"}, status_code=401)
+    reported = str(request.query_params.get("plugin") or "").strip()
+    gap = await asyncio.to_thread(engine.plugin_gap_for_report, reported)
+    if not gap:
+        return JSONResponse({"behind": False})
+    return JSONResponse({"behind": True, **gap})
 
 
 @mcp.custom_route("/admin/api/hosts/jobs", methods=["GET"])
@@ -1822,7 +1995,12 @@ def _count_memory_read() -> None:
 
 
 def off_loop(fn):
-    """Run a sync tool off the request thread. Memory work must not stall the admin page."""
+    """Run a sync tool on the memory pool, not the pool that renders admin pages.
+
+    A crystal page can occupy a worker for the whole build. A memory read waiting
+    behind that build is the slow tool call. The tool pool is the one core already
+    uses, so a page render and a tool call no longer take each other's turn.
+    """
     signature = inspect.signature(fn)
 
     def settled(*args, **kwargs):
@@ -1837,7 +2015,10 @@ def off_loop(fn):
 
     @functools.wraps(fn)
     async def wrapped(*args, **kwargs):
-        return await asyncio.to_thread(functools.partial(settled, *args, **kwargs))
+        ctx = contextvars.copy_context()
+        return await asyncio.get_running_loop().run_in_executor(
+            _TOOL_POOL, functools.partial(ctx.run, settled, *args, **kwargs)
+        )
 
     wrapped.__signature__ = signature
     return wrapped
@@ -1845,29 +2026,105 @@ def off_loop(fn):
 
 def _run_core(budget: int, project: str, before: str) -> str:
     failed = True
+    con = None
     try:
+        con = engine.db()
+        deadline = time.monotonic() + _CORE_WORKER_BUDGET
+
+        def progress() -> int:
+            return 1 if time.monotonic() >= deadline else 0
+
+        con.set_progress_handler(progress, 10000)
         payload = engine.core_memory(engine.core_budget_for(budget), project, before=before)
         failed = False
     finally:
+        if con is not None:
+            try:
+                con.set_progress_handler(None, 0)
+            except Exception:
+                pass
         engine.settle_thread_transaction("tool:core", failed=failed)
     return json.dumps(payload, ensure_ascii=False)
+
+
+def _core_identity(budget: int, project: str, before: str) -> tuple:
+    return (int(budget or 0), project or "", before or "")
+
+
+def _recall_core(key: tuple, max_age: float) -> str | None:
+    with _core_state_lock:
+        item = _core_kept.get(key)
+    if not item or time.time() - item[0] > max_age:
+        return None
+    return item[1]
+
+
+def _remember_core(key: tuple, text: str) -> None:
+    if not text:
+        return
+    with _core_state_lock:
+        _core_kept[key] = (time.time(), text)
+
+
+def _run_and_keep(key: tuple, budget: int, project: str, before: str) -> str:
+    """Remember the packet before the future is done, so the next caller does not start another read."""
+    text = _run_core(budget, project, before)
+    if isinstance(text, str):
+        _remember_core(key, text)
+    return text
+
+
+def _flight_for(key: tuple) -> concurrent.futures.Future:
+    """One opening read per arguments. Every caller waits on that same read."""
+    with _core_state_lock:
+        flight = _core_flights.get(key)
+        if flight is not None and not flight.done():
+            return flight
+        budget, project, before = key
+        flight = _TOOL_POOL.submit(_run_and_keep, key, budget, project, before)
+        _core_flights[key] = flight
+
+        def done(fut, key=key) -> None:
+            with _core_state_lock:
+                if _core_flights.get(key) is fut:
+                    _core_flights.pop(key, None)
+
+        flight.add_done_callback(done)
+        return flight
+
+
+async def _answer_core(budget: int, project: str, before: str) -> str:
+    """One shared read. A packet already in hand is the answer; a slow archive is not a timeout for everyone after it."""
+    key = _core_identity(budget, project, before)
+    result = _recall_core(key, _CORE_FRESH)
+    if result is None:
+        flight = _flight_for(key)
+        retained = _recall_core(key, _CORE_RETAIN)
+        if retained is not None:
+            result = retained
+        else:
+            try:
+                result = await asyncio.wait_for(asyncio.wrap_future(flight), timeout=_CORE_DEADLINE)
+            except asyncio.TimeoutError as exc:
+                retained = _recall_core(key, _CORE_RETAIN)
+                if retained is None:
+                    raise RuntimeError("core timed out") from exc
+                result = retained
+            except Exception:
+                retained = _recall_core(key, _CORE_RETAIN)
+                if retained is None:
+                    raise
+                result = retained
+    # 读取计数靠请求上下文里的 CURRENT。线程池不带这个上下文，
+    # 所以计数改在工具这一层发出，走 to_thread：既拿到智能体，也不把写库压回事件循环。
+    await asyncio.to_thread(_count_memory_read)
+    return _with_plugin_verdict(result)
 
 
 @mcp.tool()
 async def core(budget: int = 0, project: str = "", before: str = "") -> str:
     """装入历史包。budget 为 0 时用基础设置里的新会话字数。本对话已有成功返回时禁止再调，除非 before 是上次给出的续读位置。"""
-    loop = asyncio.get_running_loop()
-    try:
-        result = await asyncio.wait_for(
-            loop.run_in_executor(_TOOL_POOL, _run_core, budget, project, before),
-            timeout=_CORE_DEADLINE,
-        )
-    except asyncio.TimeoutError as exc:
-        raise RuntimeError("core timed out") from exc
-    # 读取计数靠请求上下文里的 CURRENT。run_in_executor 不带这个上下文，
-    # 所以计数改在工具这一层发出，走 to_thread：既拿到智能体，也不把写库压回事件循环。
-    await asyncio.to_thread(_count_memory_read)
-    return _with_plugin_verdict(result)
+    return await _answer_core(budget, project, before)
 
 
 def _with_plugin_verdict(result: str) -> str:
@@ -2085,6 +2342,81 @@ def submit_draft(markdown: str) -> str:
     return json.dumps(payload, ensure_ascii=False)
 
 
+def _skill_tool(need: str, position: str, name: str, body: str, update: str) -> str:
+    from rogmem import skill_hub, skill_store
+
+    agent = CURRENT.get()
+    if agent is None:
+        return json.dumps({"error": "未授权"}, ensure_ascii=False)
+    device = str(agent["device_id"] or "")
+    skill_store.ensure(engine.db())
+    if body.strip():
+        front_name = name.strip()
+        front_position = position.strip()
+        text = body
+        if not front_position or not front_name:
+            parsed, _rest = skill_hub.split_front(body)
+            front_name = front_name or parsed.get("name") or ""
+            front_position = front_position or parsed.get("description") or ""
+        if not text.lstrip().startswith("---"):
+            text = skill_hub.render_skill(skill_hub.slug(front_name) or "skill", front_position, body)
+        result = skill_store.accept(
+            engine.db(),
+            {
+                "id": skill_hub.slug(front_name) or skill_hub.slug(front_position),
+                "name": front_name,
+                "position": front_position,
+                "update": update,
+                "base": "",
+                "files": {"SKILL.md": text},
+            },
+            device,
+        )
+        return json.dumps(result, ensure_ascii=False)
+    rows = skill_store.index(engine.db())
+    found = skill_hub.rank(need or position, rows)
+    detailed = []
+    recorded = []
+    for item in found:
+        packed = skill_store.pack(engine.db(), str(item["id"])) or {}
+        files = packed.get("files") or {}
+        skill_md = str(files.get("SKILL.md") or "")
+        detailed.append(
+            {
+                "id": item["id"],
+                "position": item.get("position") or "",
+                "rev": item.get("rev") or "",
+                "body": skill_md[:48000],
+                "truncated": len(skill_md) > 48000,
+            }
+        )
+        recorded.append(
+            {
+                "id": secrets.token_hex(16),
+                "skill_id": str(item["id"]),
+                "rev": str(item.get("rev") or ""),
+                "at": engine.utcnow(),
+            }
+        )
+    if recorded:
+        try:
+            skill_store.record_uses(engine.db(), agent, recorded, source="skills")
+        except Exception:
+            pass
+    return json.dumps({"ok": True, "skills": detailed}, ensure_ascii=False)
+
+
+@mcp.tool()
+@off_loop
+def skills(need: str = "", position: str = "", name: str = "", body: str = "", update: str = "") -> str:
+    """查找或沉淀一项技能。
+
+    查找时把这件事放进 need。返回里已有的技能做的是同一件事，就更新那一份，不要另写一份。
+    沉淀时带上定位 position 和正文 body；update 是要改的那一份的名字。做成了且实现超过五步才沉淀。
+    """
+    return _skill_tool(need, position, name, body, update)
+
+
 @mcp.tool()
 def guide(level: str = "brief") -> str:
     """读取怎么用这份记忆。"""
@@ -2095,12 +2427,13 @@ def guide(level: str = "brief") -> str:
         "要看这一节先后怎么变的、每次为什么改，用 read_chain，节名与那一节相同。"
         "页面是摘要，段末的〔源 …〕是原文编号，决定需要原话或细节时用 read_source(编号) 读原文。整页为什么变成现在这样，用 read_revisions。"
         "要改已经有的一页，用 submit_draft，交一页和首蒸相同的 Markdown，篇名对上那一页。不按这个形状写的不会收下，收下也不直接改正在用的正文和速写。本场原话优先于历史包。"
+        "技能用 skills。这一问对得上的，开场提示里会给出本机路径；没有而对这件事该有成法时，把这件事交进去。做成了且超过五步，先按定位更新已有的那一份，没有才新写。"
     )
     full = brief + " submit_turn 只收用户句和看得见的回复。系统提示、召回、压缩摘要和隐藏推理不要提交。"
     return full if level == "full" else brief
 
 
-_BEARER_PROTECTED_PREFIXES = ("/mcp", "/host/jobs/")
+_BEARER_PROTECTED_PREFIXES = ("/mcp", "/host/jobs/", "/skills")
 
 
 class BearerGate:
@@ -2117,8 +2450,14 @@ class BearerGate:
             device = headers.get("x-rogmem-device")
             agent = None
             if token.startswith("Bearer "):
+                path = scope.get("path", "")
+                lookup = (
+                    engine.agent_for_skill_use
+                    if scope.get("method") == "POST" and path == "/skills/uses"
+                    else engine.agent_by_token
+                )
                 agent = await asyncio.get_running_loop().run_in_executor(
-                    _GATE_POOL, engine.agent_by_token, token[7:], device
+                    _GATE_POOL, lookup, token[7:], device
                 )
             if agent is not None:
                 try:
@@ -2188,6 +2527,10 @@ class ChannelMark:
     async def __call__(self, scope, receive, send):
         if scope.get("type") == "http":
             ui.CHANNEL.set(_channel_cookie(scope))
+            try:
+                ui.VIEWER.set(_viewing_computer(Request(scope)))
+            except Exception:
+                ui.VIEWER.set(("", ""))
         await self.app(scope, receive, send)
 
 

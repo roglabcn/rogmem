@@ -55,3 +55,23 @@ def test_a_unit_that_raises_does_not_take_the_worker_with_it(monkeypatch):
 
     assert len(calls) >= 2, "崩过一次之后还要继续泵下一件"
     assert slept, "每一轮都要让出"
+
+
+def test_paused_loop_does_not_pump_or_hot_poll(monkeypatch):
+    """暂停时 worker 不进泵、不按 0.2 秒空转，只按慢节拍看开关是否抬起。"""
+    monkeypatch.setattr(app.engine, "distill_paused", lambda: True)
+    pumped = {"n": 0}
+    monkeypatch.setattr(app.engine, "pump_one", lambda: pumped.__setitem__("n", pumped["n"] + 1))
+    slept: list[float] = []
+
+    def fake_sleep(seconds):
+        slept.append(seconds)
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(app.time, "sleep", fake_sleep)
+
+    with pytest.raises(KeyboardInterrupt):
+        app._distill_loop()
+
+    assert pumped["n"] == 0, "暂停时不许泵活"
+    assert slept == [app._PAUSED_POLL_SECONDS], slept
