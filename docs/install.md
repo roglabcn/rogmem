@@ -10,7 +10,7 @@
 - 不设置 `ROGMEM_NO_PASSWORD`。
 - 不把钥匙、浏览器会话、授权码写进对话或仓库。
 - 不读取浏览器里保存的登录会话。
-- 不在这台电脑上跑蒸馏。
+- 不在这台电脑上跑萃取。
 - 不改 Hermes 的 `MEMORY.md` 和 `USER.md`。
 - 不在 NAS 上 clone，也不在 NAS 上 `pip install`。构建在你自己的电脑上，平台是 `linux/amd64`。
 - 入口地址用你刚刚在极空间打开的那一页。不要假设一个固定的远程名字，也不要靠扫描本机端口去发现中枢。
@@ -28,8 +28,8 @@
 | 端口 | 生成的 Compose 只有 `18080:18080`，`ROGMEM_RELEASE` 为 `PUB`，没有 `ROGMEM_NO_PASSWORD` | 18080 已被别的容器占用：停止并告诉用户。不要改成别的端口 |
 | 项目 | 极空间上还没有 id 为 `rogmem` 的项目，并且命令带了 `--confirm-absent` | 已有同名项目：停止，问这是不是要升级的那一份。不要重建，不要删卷 |
 | 上传之后 | 脚本打印「请到极空间确认」，并给出 tar 在个人空间中的路径和本地 Compose 路径 | 人还没在网页里新建项目：停止。脚本不会自己创建或重建项目 |
-| 启动后 | 用户给出的入口上，`/healthz` 满足 `ok=true`、`service=rogmem`、`embed=fastembed`、`password_ready=true`，`version` 为 `V1-<这次打包时间>-PUB` | 打不开、`service` 不是 `rogmem`、口令未就绪：停止。不要为了通过去改检查 |
-| 宿主 | `python3.12 -m rogmem hosts scan` 列出已安装程序。用户点名之后才 `hosts connect --confirm --grant` | 18780 上已是另一个 `hub`：停止，让用户关掉占用进程。不要改端口。用户没点名程序：停止 |
+| 启动后 | 用户给出的入口上，`/healthz` 满足 `ok=true`、`service=rogmem`、`embed=fastembed`、`password_ready=true`，`version` 为 `S-V1-<这次打包时间>-PUB` | 打不开、`service` 不是 `rogmem`、口令未就绪：停止。不要为了通过去改检查 |
+| 宿主 | `python3.12 -m rogmem hosts scan` 列出已安装程序。用户点名之后才 `hosts connect --confirm --ticket` | 18780 上已是另一个 `hub`：停止，让用户关掉占用进程。不要改端口。用户没点名程序：停止 |
 | 历史 | 只在用户说出同意后运行 `history upload --confirm` | 没这句话：停止在 `history preview`。不要跑 `history follow` |
 
 官方命令行不能新建 Docker 项目，也不能改 Docker。所以「请到极空间确认」之后必须由人操作。
@@ -74,11 +74,11 @@ python3 scripts/install_zspace.py \
 curl -sS "$ORIGIN/healthz"
 ```
 
-要通过：`ok` 为 true，`service` 为 `rogmem`，`embed` 为 `fastembed`，`password_ready` 为 true，`version` 为 `V1-` 加上这次 10 位打包时间再加 `-PUB`。镜像里没有 `BUILD_STAMP` 时，版本是 `V1-未打包`。
+要通过：`ok` 为 true，`service` 为 `rogmem`，`embed` 为 `fastembed`，`password_ready` 为 true，`version` 为 `S-V1-` 加上这次 10 位打包时间再加 `-PUB`。镜像里没有 `BUILD_STAMP` 时，版本是 `S-V1-未打包`。
 
 首次启动会在数据卷写下 `admin.password`（权限 600），内容是初始口令 `Rogmem@2026`。管理台默认免密，可直接进入。在基础设置设了密码，或关掉免密之后，管理写操作才检查口令。关掉免密会让已经打开的管理会话失效，之后未登录再打开要先到登录页。`/healthz`、`/host-bootstrap`、`/host-client.whl` 不需要管理口令。`/mcp` 要各宿主自己的钥匙。
 
-然后由人在模型管理里填写供应商密钥。仓库没有默认密钥。不填模型，服务能起来，蒸馏不会工作。不要把密钥写进 Compose、环境文件或对话。
+然后由人在模型管理里填写供应商密钥。仓库没有默认密钥。不填模型，服务能起来，萃取不会工作。不要把密钥写进 Compose、环境文件或对话。
 
 ## 这台电脑登记为宿主
 

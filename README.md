@@ -236,9 +236,9 @@ python3.12 -m rogmem channel
 
 ## 版本与联系
 
-关于页和 `/healthz` 使用同一套版本号。打包后的正式环境是 `V1-` 加 10 位打包时间再加后缀：私有仓库 `rogmem-dev` 盖 `-DEV`，公开仓库 `rogmem` 才盖 `-PUB`。预发布是同一打包时间加 `-PRE`。没有经过打包的运行显示 `V1-未打包`。
+关于页和 `/healthz` 使用同一套版本号。服务器版本是 `S-V1-` 加 10 位打包时间再加后缀，插件版本是 `P-V1-` 加同一套打包时间与后缀：私有仓库 `rogmem-dev` 盖 `-DEV`，公开仓库 `rogmem` 才盖 `-PUB`。预发布是同一打包时间加 `-PRE`。没有经过打包的运行显示 `S-V1-未打包`。更早登记、没有 `S-` 前缀的 `V1-` 标签仍按服务器版本读取。
 
-代码在 [`rogmem/`](rogmem/)。给在这个仓库里工作的智能体的约定在 [`AGENTS.md`](AGENTS.md)。哪些文档已经过期，看 [`docs/CURRENT.md`](docs/CURRENT.md)。
+代码在 [`rogmem/`](rogmem/)。哪些文档已经过期，看 [`docs/CURRENT.md`](docs/CURRENT.md)。装到极空间看 [`docs/install.md`](docs/install.md)。改对外介绍之前读 [`skills/rogmem-readme/SKILL.md`](skills/rogmem-readme/SKILL.md)。
 
 - 署名：ROGLAB 顽皮实验室
 - 官网：[www.roglab.cn](https://www.roglab.cn)
