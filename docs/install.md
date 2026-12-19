@@ -28,7 +28,7 @@
 | 端口 | 生成的 Compose 只有 `18080:18080`，`ROGMEM_RELEASE` 为 `PUB`，没有 `ROGMEM_NO_PASSWORD` | 18080 已被别的容器占用：停止并告诉用户。不要改成别的端口 |
 | 项目 | 极空间上还没有 id 为 `rogmem` 的项目，并且命令带了 `--confirm-absent` | 已有同名项目：停止，问这是不是要升级的那一份。不要重建，不要删卷 |
 | 上传之后 | 脚本打印「请到极空间确认」，并给出 tar 在个人空间中的路径和本地 Compose 路径 | 人还没在网页里新建项目：停止。脚本不会自己创建或重建项目 |
-| 启动后 | 用户给出的入口上，`/healthz` 满足 `ok=true`、`service=rogmem`、`embed=fastembed`、`password_ready=true`，`version` 为 `V1-<这次打包时间>-PUB` | 打不开、`service` 不是 `rogmem`、口令未就绪：停止。不要为了通过去改检查 |
+| 启动后 | 用户给出的入口上，`/healthz` 满足 `ok=true`、`service=rogmem`、`embed=fastembed`、`password_ready=true`，`version` 为 `S-V1-<这次打包时间>-PUB` | 打不开、`service` 不是 `rogmem`、口令未就绪：停止。不要为了通过去改检查 |
 | 宿主 | `python3.12 -m rogmem hosts scan` 列出已安装程序。用户点名之后才 `hosts connect --confirm --grant` | 18780 上已是另一个 `hub`：停止，让用户关掉占用进程。不要改端口。用户没点名程序：停止 |
 | 历史 | 只在用户说出同意后运行 `history upload --confirm` | 没这句话：停止在 `history preview`。不要跑 `history follow` |
 
@@ -74,7 +74,7 @@ python3 scripts/install_zspace.py \
 curl -sS "$ORIGIN/healthz"
 ```
 
-要通过：`ok` 为 true，`service` 为 `rogmem`，`embed` 为 `fastembed`，`password_ready` 为 true，`version` 为 `V1-` 加上这次 10 位打包时间再加 `-PUB`。镜像里没有 `BUILD_STAMP` 时，版本是 `V1-未打包`。
+要通过：`ok` 为 true，`service` 为 `rogmem`，`embed` 为 `fastembed`，`password_ready` 为 true，`version` 为 `S-V1-` 加上这次 10 位打包时间再加 `-PUB`。镜像里没有 `BUILD_STAMP` 时，版本是 `S-V1-未打包`。
 
 首次启动会在数据卷写下 `admin.password`（权限 600），内容是初始口令 `Rogmem@2026`。管理台默认免密，可直接进入。在基础设置设了密码，或关掉免密之后，管理写操作才检查口令。关掉免密会让已经打开的管理会话失效，之后未登录再打开要先到登录页。`/healthz`、`/host-bootstrap`、`/host-client.whl` 不需要管理口令。`/mcp` 要各宿主自己的钥匙。
 
