@@ -53,11 +53,10 @@ README 是给打开仓库的人看的产品介绍。它跟着现在跑着的产�
 | `rogmem/ui.py` | `CONSOLE` 顶栏、`sources_page` 的 title 和空栏文案、`source_detail` 的 title、相关注释 |
 | `README.md` | 两样东西的条目、mermaid 的来源框、「现状」和管理台栏目那两句 |
 | `skills/rogmem-readme/` | 口径里的术语表、`reference.md` 的主张对照表行名 |
-| `skills/rogbench/SKILL.md` | description 和正文里的旧词 |
-| `tests/` | 锁 UI 文案的断言（`test_source_nav.py`、`test_scene_kind_labels.py` 等）和 `tests/live_check.py` 的验收检查 |
-| `scripts/` | 样例文案，例如 `verify_raw_text_wrap.py` 的示例正文标题 |
+| `tests/` | 锁 UI 文案的断言（`test_source_nav.py`、`test_scene_kind_labels.py` 等） |
+| `scripts/` | 公开树里的安装与抽离脚本 |
 
-不改：`tab=session` / `tab=file` 这类路由参数、`sources.kind` 底层值、测试文件名，以及 `docs/superpowers/specs` 和 `plans` 里带日期的历史设计稿、计划（那是当时的记录，不是现行口径）。
+不改：`tab=session` / `tab=file` 这类路由参数、`sources.kind` 底层值、测试文件名。
 
 改完核三件事：① 跑 README 契约测试和锁文案的测试，和 `main` 基线比失败集，不能有新增失败；② 直接生成两页 HTML，确认新词出现、旧词消失；③ `git diff main --stat` 只该有文案行。
 
