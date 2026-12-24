@@ -12459,28 +12459,12 @@ def _resolve_statement_valid_until(field, chapter, event_at, valid_until) -> str
     return (_event_date(event_at).date() + timedelta(days=_soft_ttl_days())).isoformat()
 
 
-def _valid_until_expired(valid_until, now: datetime) -> bool:
-    parsed = parse_valid_until(valid_until)
-    if not parsed:
-        return False
-    return datetime.strptime(parsed, "%Y-%m-%d").date() < now.date()
-
-
 def _row_event_at(row) -> str | None:
     if "event_at" in row.keys() and row["event_at"]:
         return row["event_at"]
     if "created_at" in row.keys() and row["created_at"]:
         return row["created_at"]
     return None
-
-
-def _effective_valid_until(row, *, allow_undated: bool):
-    until = row["valid_until"] if "valid_until" in row.keys() else None
-    if until or allow_undated:
-        return until
-    field = row["field"] if "field" in row.keys() else None
-    chapter = row["chapter"] if "chapter" in row.keys() else None
-    return _resolve_statement_valid_until(field, chapter, _row_event_at(row), None)
 
 
 def _backfill_undated_focus_statements(con) -> int:
@@ -15123,15 +15107,6 @@ def _parse_capabilities(raw: str) -> set[str]:
     return {part.strip() for part in str(raw).split(",") if part and part.strip()}
 
 
-def agent_has_capability(agent_id: str, cap: str) -> bool:
-    row = db().execute(
-        "SELECT capabilities FROM agents WHERE id=?", (agent_id,)
-    ).fetchone()
-    if row is None:
-        return False
-    return cap in _parse_capabilities(row["capabilities"])
-
-
 _UNKNOWN_JOB_RESPONSE = {"ok": False, "refused": "unknown-job"}
 
 
@@ -16674,10 +16649,6 @@ def rollback(crystal_id: str, revision_id: int | None = None) -> dict:
         con.commit()
     leaked = db().execute("SELECT body FROM sources WHERE redacted=1 AND body LIKE '%sk-live-%'").fetchone()
     return {"ok": True, "restored_secret": bool(leaked), "closed": closed}
-
-
-def alerts() -> list[dict]:
-    return [dict(r) for r in db().execute("SELECT id,created_at,message,open FROM alerts ORDER BY id DESC LIMIT 80")]
 
 
 def _apply_rejudge_update(con, field: str, old_text: str, new_text: str, quote: str, source, *, store=None, commit: bool = True) -> None:

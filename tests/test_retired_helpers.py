@@ -33,6 +33,9 @@ RETIRED = {
             "_parse_iso",
             "read_document",
             "_apply_outcome",
+            "agent_has_capability",
+            "_valid_until_expired",
+            "_effective_valid_until",
         }
     ),
     "rogmem/ui.py": frozenset({"_one_sentence", "_origin_links_html"}),
