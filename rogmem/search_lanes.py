@@ -183,7 +183,7 @@ def _neighbours(
 
 
 def _page_hit(con: sqlite3.Connection, crystal_id: str, query: str) -> tuple[str, dict] | None:
-    from rogmem.crystal_index import excerpt, readable_text
+    from rogmem.crystal_index import relevant_passage, readable_text
 
     page = con.execute(
         """SELECT id, name, status, IFNULL(body_md,'') AS body_md, IFNULL(sketch_md,'') AS sketch_md
@@ -193,16 +193,45 @@ def _page_hit(con: sqlite3.Connection, crystal_id: str, query: str) -> tuple[str
     if not page or page["status"] != "active":
         return None
     shown = readable_text(page["name"] or "", page["body_md"] or "", page["sketch_md"] or "")
-    return (
-        "page:" + page["id"],
-        {
-            "crystal": page["name"] or "",
-            "field": "正文",
-            "text": excerpt(shown, query) if shown else (page["name"] or ""),
-            "source_id": "",
-            "match": "图谱",
-        },
-    )
+    # Lazy import: engine.search already loaded this module; avoids import cycle at load.
+    from rogmem import engine
+
+    item = {
+        "crystal": page["name"] or "",
+        "field": "正文",
+        "text": relevant_passage(shown, query) if shown else (page["name"] or ""),
+        "source_id": "",
+        "match": "图谱",
+    }
+    # Read the clock through the caller's connection, never the global engine.db().
+    engine._mark_search_event(item, engine._latest_event_at(page["id"], con))
+    engine._reveal_search_events([item])
+    return ("page:" + page["id"], item)
+
+
+def _column(row, key: str) -> str:
+    """A text column, empty when the row does not carry it."""
+    try:
+        value = row[key]
+    except (KeyError, IndexError):
+        return ""
+    if value is None:
+        return ""
+    return str(value).strip()
+
+
+def _without_event_prefix(payload: dict) -> str:
+    """The hit text without the leading event-time line, so scoring sees the stored text."""
+    text = str(payload.get("text") or "")
+    when = str(payload.get("event_at") or "").strip()
+    if not when:
+        return text
+    line = f"事件时间：{when}"
+    if text == line:
+        return ""
+    if text.startswith(line + "\n"):
+        return text[len(line) + 1:]
+    return text
 
 
 def _statement_hits(
@@ -222,31 +251,44 @@ def _statement_hits(
     # pre-cut by created_at (or any ingest-order proxy) then hope overlap survived.
     _ = scan  # kept for call-site compatibility; ceiling is ``limit`` after score.
     rows = con.execute(
-        """SELECT s.id, s.field, s.text, s.source_id, c.name AS crystal
+        """SELECT s.id, s.field, s.text, s.source_id, s.event_at, c.name AS crystal,
+                  IFNULL(src.event_at,'') AS source_event_at,
+                  IFNULL(src.event_basis,'') AS source_event_basis,
+                  IFNULL(src.ingested_at,'') AS source_ingested_at
            FROM statements s
            JOIN crystallizations c ON c.id=s.crystal_id
+           LEFT JOIN sources src ON src.id=s.source_id
            WHERE s.crystal_id=? AND s.invalid_at IS NULL AND s.trust='written'""",
         (crystal_id,),
     ).fetchall()
+    from rogmem import engine
+
     scored: list[tuple[float, str, dict]] = []
     for row in rows:
         text = row["text"] or ""
+        # Score the stored text; the visible event clock is added after scoring.
         rel = _token_overlap(query, text)
-        scored.append(
-            (
-                rel,
-                row["id"],
-                {
-                    "crystal": row["crystal"] or "",
-                    "field": row["field"],
-                    "text": text,
-                    "source_id": row["source_id"],
-                    "match": "图谱",
-                },
-            )
+        payload = {
+            "crystal": row["crystal"] or "",
+            "field": row["field"],
+            "text": text,
+            "source_id": row["source_id"],
+            "match": "图谱",
+        }
+        engine._mark_search_event(
+            payload,
+            engine._statement_speech_clock(
+                _column(row, "event_at"),
+                _column(row, "source_event_at"),
+                _column(row, "source_event_basis"),
+                _column(row, "source_ingested_at"),
+            ),
         )
+        scored.append((rel, row["id"], payload))
     scored.sort(key=lambda item: (-item[0], item[1]))
-    return [(key, payload) for _rel, key, payload in scored[:limit]]
+    kept = scored[:limit]
+    engine._reveal_search_events([payload for _rel, _key, payload in kept])
+    return [(key, payload) for _rel, key, payload in kept]
 
 
 def graph_lane(
@@ -298,7 +340,7 @@ def graph_lane(
             continue
         for key, payload in _statement_hits(con, cid, query):
             # Prefer neighbours whose evidence still overlaps the residual query.
-            overlap = _token_overlap(query, payload.get("text") or "")
+            overlap = _token_overlap(query, _without_event_prefix(payload))
             scored.append((activation * (0.55 + 0.45 * overlap), key, payload))
     scored.sort(key=lambda item: (-item[0], item[1]))
     out: list[tuple[str, dict]] = []
@@ -391,18 +433,30 @@ def temporal_lane(
             proximity = 1.0
         # Similarity-first (Hindsight temporal arm); proximity is a tie-break boost.
         similarity = rel * 0.85 + proximity * 0.15 if residual else proximity
+        payload = {
+            "crystal": row["crystal"] or "",
+            "field": row["field"],
+            "text": text,
+            "source_id": row["source_id"],
+            "match": "时间",
+        }
+        from rogmem import engine
+
+        engine._mark_search_event(
+            payload,
+            engine._statement_speech_clock(
+                _column(row, "event_at"),
+                _column(row, "source_event_at"),
+                _column(row, "source_event_basis"),
+                _column(row, "source_ingested_at"),
+            ),
+        )
         pool.append(
             {
                 "id": row["id"],
                 "similarity": similarity,
                 "event_at": event,
-                "payload": {
-                    "crystal": row["crystal"] or "",
-                    "field": row["field"],
-                    "text": text,
-                    "source_id": row["source_id"],
-                    "match": "时间",
-                },
+                "payload": payload,
             }
         )
     if not pool:
@@ -420,5 +474,8 @@ def temporal_lane(
     # Re-sort selected by similarity for RRF rank positions.
     selected.sort(key=lambda r: float(r["similarity"]), reverse=True)
     hits = [(row["id"], row["payload"]) for row in selected]
+    from rogmem import engine
+
+    engine._reveal_search_events([payload for _key, payload in hits])
     # Report full in-window pool size — coverage/budget already shrink ``hits``.
     return hits[:budget], len(pool)

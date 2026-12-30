@@ -65,7 +65,9 @@ def build_parser() -> argparse.ArgumentParser:
     plugin_status.add_argument("--no-verify", action="store_true", help="只比版本，不执行钩子")
     plugin_update = plugin_sub.add_parser("update", help="从本机门口取中枢的插件，装到本机所有宿主并复核")
     _add_home(plugin_update)
-    plugin_update.add_argument("--keep-door", action="store_true", help="不重启本机门口进程")
+    mode = plugin_update.add_mutually_exclusive_group()
+    mode.add_argument("--keep-door", action="store_true", help="不重启本机门口进程")
+    mode.add_argument("--plugin-only", action="store_true", help="只更新插件并确认门口换代，不接管或同步技能；日常同步不变")
 
     skills = sub.add_parser("skills", help="本机技能库：一份目录，软链接进各个宿主，和中枢对齐")
     skills_sub = skills.add_subparsers(dest="skills_command")
@@ -369,14 +371,13 @@ def _channel_closed_text(refused: str, hub: str) -> str:
 
 def channel_main(args: argparse.Namespace) -> int:
     """Hold the local door open. The entrance may move; the hub identity does not."""
+    from rogmem import plugin
+
     inst = _installer()
     home = _home(args)
-    try:
-        from rogmem.skill_hub import startup
-
-        startup(home)
-    except Exception:
-        pass
+    # Snapshot before probing: a second login agent can exit via "ready", and
+    # the updater can finish as soon as the new listener answers whoami.
+    updating_at_start = plugin.update_in_progress(home, starting=True)
     origin = str(getattr(args, "origin", "") or "").strip()
     hub = str(getattr(args, "hub", "") or "").strip() or os.environ.get("ROGMEM_HUB", "").strip()
     ticket_text = str(getattr(args, "ticket", "") or "").strip() or os.environ.get("ROGMEM_TICKET", "").strip()
@@ -531,6 +532,18 @@ def channel_main(args: argparse.Namespace) -> int:
         server = inst.forward(inst.FIXED_FORWARD_PORT, found, home=home, hub=identity)
     from rogmem.host_hook import drain_outbox
 
+    # Only the process that actually owns the socket can initialize skills.
+    # A late KeepAlive retry may have missed the entire update lock.
+    updating_at_start = updating_at_start or plugin.update_in_progress(home, starting=True)
+    if updating_at_start:
+        plugin.door_ready(home)
+    else:
+        try:
+            from rogmem.skill_hub import startup
+
+            startup(home)
+        except Exception:
+            pass
     started_with = _installed_plugin(home)
     try:
         while True:
@@ -542,18 +555,19 @@ def channel_main(args: argparse.Namespace) -> int:
                 _reexec_door()
             try:
                 drain_outbox(home)
-                try:
-                    from rogmem.skill_hub import reconcile_home
+                if not updating_at_start and not plugin.update_in_progress(home):
+                    try:
+                        from rogmem.skill_hub import reconcile_home
 
-                    reconcile_home(home, timeout=1.5, full=True)
-                except Exception:
-                    pass
-                try:
-                    from rogmem.skill_hub import flush_uses
+                        reconcile_home(home, timeout=1.5, full=True)
+                    except Exception:
+                        pass
+                    try:
+                        from rogmem.skill_hub import flush_uses
 
-                    flush_uses(home, timeout=2.0)
-                except Exception:
-                    pass
+                        flush_uses(home, timeout=2.0)
+                    except Exception:
+                        pass
                 try:
                     _note_presence(home)
                 except Exception:
@@ -571,6 +585,7 @@ def channel_main(args: argparse.Namespace) -> int:
                     pass
             except Exception:
                 pass
+            updating_at_start = False
             time.sleep(10)
     finally:
         server.shutdown()
@@ -1434,7 +1449,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.plugin_command == "status":
             return _emit(plugin_cli.status(home, verify=not args.no_verify))
         if args.plugin_command == "update":
-            return _emit(plugin_cli.update(home, restart_door=not args.keep_door))
+            return _emit(plugin_cli.update(home, restart_door=not args.keep_door, plugin_only=args.plugin_only))
         parser.parse_args(["plugin", "--help"])
         return 2
     if command == "hosts":

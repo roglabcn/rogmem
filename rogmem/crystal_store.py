@@ -10,7 +10,7 @@ existing column either way.
 On-ship wipe of leftover thick blobs is allowed (not a thick→thin migration).
 Read paths are thin-only. ``project_thick`` is a deprecated fail-closed
 tombstone — do not claim the store is zero-thick; leftover blobs still
-need ``scripts/wipe_thick_blobs.sql``.
+are not part of the live read path.
 """
 
 from __future__ import annotations
@@ -275,12 +275,12 @@ def project_thick(row: sqlite3.Row | dict) -> ThinCrystal:
     """Deprecated. Not a live read path.
 
     Historical ``summary_json`` / ``chapters_json`` blobs stay in the DB until
-    ``scripts/wipe_thick_blobs.sql``. Callers must use ``hydrate`` / thin
+    the historical thick columns. Callers must use ``hydrate`` / thin
     columns. This tombstone raises so leftover calls fail closed.
     """
     raise ThickReadDeprecated(
         "project_thick is retired; read paths are thin-only. "
-        "On-ship leftover thick blobs still need wipe_thick_blobs.sql."
+        "On-ship leftover thick blobs are ignored by thin reads."
     )
 
 

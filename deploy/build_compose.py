@@ -7,12 +7,7 @@ Build on the user's computer, then import the image on 极空间:
 
 Runtime deps (libgomp, venv) live in the Dockerfile, not in a compose `sh -c`.
 CPU, memory, budget, and HF_ENDPOINT are install parameters. The committed
-example uses a small default, not the 6-core / 12G ceiling of one 16GB machine.
-See docs/install.md.
-
-This file is the open-source example. Do not paste it over the existing
-rogmem-dev production project. That project stays at 6 cores, 12G, budget 0.75,
-and its release suffix is DEV.
+example uses a small default. See docs/install.md.
 """
 
 from __future__ import annotations
@@ -37,8 +32,8 @@ def render(
     release: str = "PUB",
     image: str = IMAGE,
 ) -> str:
-    if release not in {"DEV", "PUB", "PRE"}:
-        raise SystemExit("ROGMEM_RELEASE 只认 DEV、PUB 或 PRE")
+    if release not in {"PUB", "PRE"}:
+        raise SystemExit("ROGMEM_RELEASE 只认 PUB 或 PRE")
     for label, value in (
         ("cpus", cpus),
         ("mem_limit", mem_limit),
@@ -52,8 +47,7 @@ def render(
 # 已有同名项目时不要重建，不要删除 rogmem-data 或 rogmem-scan。
 # 镜像在你自己的电脑上构建并导入，不要在 NAS 上编译，也不要把业务源码打进这份文件。
 #   docker buildx build --load --platform linux/amd64 -t {image} .
-# 示例资源是保守默认（2 核、4G、预算 0.5）。6 核、12G、预算 0.75 只属于一台 8 核 16GB 的机器，不要抄到更小的机器上。
-# 这是开源示例。不要用它覆盖 rogmem-dev 上已经在跑的生产项目。
+# 示例资源是保守默认（2 核、4G、预算 0.5）。机器更大或更小，用安装参数改上限，不要改端口。
 # 向量模型在构建镜像时放进 /opt/fastembed。构建机必须能下载 BAAI/bge-small-zh-v1.5。HF_ENDPOINT 是构建参数。
 # 启动后用你自己打开的入口看 /healthz。端口只有 18080:18080。
 # 首次启动在数据卷写入 admin.password。用这一次明文登录。不要设置 ROGMEM_NO_PASSWORD。

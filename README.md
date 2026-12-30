@@ -122,12 +122,19 @@ flowchart LR
 python -m rogmem skills sync
 ```
 
+普通插件更新也会同步技能。只更新插件用 `python -m rogmem plugin update --plugin-only`，不接管或同步技能，不改变日常调度。旧客户端不认识此选项时请停下，不要去掉选项重试。
+
 ## 已经接上的宿主
 
 | 宿主 | 接入方式 |
 | --- | --- |
 | Cursor、Trae、Hermes、Codex、WorkBuddy、CodeBuddy | 同一份 hook |
 | DSH | 插件 |
+| 支持自定义请求头的远程 MCP 客户端 | Streamable HTTP |
+
+没有安装极空间客户端的电脑或云端智能体，也能通过自己信任的 HTTPS 服务器接入。管理员在「宿主管理 → 远程 MCP」配对后，中枢主动连接服务器。每个客户端分别配置地址、密钥和设备号。默认关闭。
+
+远程接入可以读历史包、检索和回看来源，用 `submit_turn` 写入对话、用 `submit_draft` 提交已有页面的修订草稿。仅添加 MCP 不会自动记录对话，也不接入本机导入作业、共享技能或管理台。
 
 宿主管理列出所有设备上的宿主。列表不单列设备名，筛选仍按设备。当前这台电脑只在显示名后面加「（本机）」，这个字不写进设备名。
 
@@ -236,9 +243,9 @@ python3.12 -m rogmem channel
 
 ## 版本与联系
 
-关于页和 `/healthz` 使用同一套版本号。打包后的正式环境是 `V1-` 加 10 位打包时间再加后缀：私有仓库 `rogmem-dev` 盖 `-DEV`，公开仓库 `rogmem` 才盖 `-PUB`。预发布是同一打包时间加 `-PRE`。没有经过打包的运行显示 `V1-未打包`。
+关于页和 `/healthz` 使用同一套版本号。服务器版本是 `S-V1-` 加 10 位打包时间再加 `-PUB`，插件版本是 `P-V1-` 加同一套打包时间与 `-PUB`。没有经过打包的运行显示 `S-V1-未打包`。更早登记、没有 `S-` 前缀的 `V1-` 标签仍按服务器版本读取。
 
-代码在 [`rogmem/`](rogmem/)。给在这个仓库里工作的智能体的约定在 [`AGENTS.md`](AGENTS.md)。哪些文档已经过期，看 [`docs/CURRENT.md`](docs/CURRENT.md)。
+代码在 [`rogmem/`](rogmem/)。装到极空间看 [`docs/install.md`](docs/install.md)。
 
 - 署名：ROGLAB 顽皮实验室
 - 官网：[www.roglab.cn](https://www.roglab.cn)

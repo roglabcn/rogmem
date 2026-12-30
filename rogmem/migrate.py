@@ -11,7 +11,7 @@ import sqlite3
 from collections.abc import Callable
 
 # 当前库应达到的版本。新增步骤时只加一档，并写进 _STEPS。
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 
 def current_version(con: sqlite3.Connection) -> int:
@@ -52,8 +52,24 @@ def _v1_defense_hits(con: sqlite3.Connection) -> None:
         )
 
 
+def _v2_opening_session(con: sqlite3.Connection) -> None:
+    """Carry each turn's session onto its opening row, so core can group excerpts by session
+    without opening the archive. Runs once; the triggers keep it current afterwards."""
+    columns = {row[1] for row in con.execute("PRAGMA table_info(source_openings)")}
+    if not columns:
+        return
+    if "session_id" not in columns:
+        con.execute("ALTER TABLE source_openings ADD COLUMN session_id TEXT NOT NULL DEFAULT ''")
+    con.execute(
+        """UPDATE source_openings
+           SET session_id = IFNULL(
+                 (SELECT s.session_id FROM sources s WHERE s.id = source_openings.id), '')"""
+    )
+
+
 _STEPS: list[tuple[int, Callable[[sqlite3.Connection], None]]] = [
     (1, _v1_defense_hits),
+    (2, _v2_opening_session),
 ]
 
 

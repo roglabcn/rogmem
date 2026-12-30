@@ -87,6 +87,8 @@ def host_update_prompt() -> str:
         "请把本机的 rogmem 插件更新到中枢的最新版本。插件包括：宿主钩子、全局规则、Hermes 记忆插件、DSH 插件、本机客户端和本机门口。\n"
         "这不是重新接入。不要新领钥匙，不要改已有钥匙或配置，不要动记忆数据，不要改端口或卷。\n\n"
         f"本机门口 {DOOR} 已经记住这份中枢的身份 {HUB_MARK}。\n"
+        "发版机只按本次发版工作树的生产技能执行 python -m rogmem plugin update --plugin-only，失败就停。"
+        "以下普通更新也会同步技能；发版机或要求不同步时不要执行以下步骤。\n"
         "1. 能运行 python -m rogmem 时，直接运行 python -m rogmem plugin update。它从本机门口取插件、装好、重写本机所有宿主，"
         "再把每个宿主登记的钩子原样执行一遍，并重启本机门口。\n"
         f"2. 运行不了时（太旧的客户端没有 plugin 子命令），先从 {DOOR}/host-bootstrap 下载安装器，用当前 Python 运行它刷新客户端，"

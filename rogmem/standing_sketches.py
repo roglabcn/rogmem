@@ -96,7 +96,22 @@ BUILTIN_SPECS: tuple[StandingSpec, ...] = (
 
 
 def ensure_schema(con: sqlite3.Connection) -> None:
-    con.executescript(_DDL)
+    """Create standing_sketches if needed without ending an open transaction.
+
+    Python's Connection.executescript issues a COMMIT before the script runs.
+    Callers refresh sketches inside an apply transaction; an early commit would
+    leave partial writes that a later rollback cannot undo. Individual execute
+    statements keep DDL inside the caller's transaction.
+
+    Do not remember "schema ready" on the connection object: the first CREATE
+    can happen inside a transaction that later rolls back, which would remove
+    the table while leaving any such mark set. CREATE IF NOT EXISTS via execute
+    is cheap and stays correct after rollback.
+    """
+    for statement in _DDL.split(";"):
+        sql = statement.strip()
+        if sql:
+            con.execute(sql)
 
 
 def ensure_registry(con: sqlite3.Connection) -> None:

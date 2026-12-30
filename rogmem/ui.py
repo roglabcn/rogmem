@@ -1340,11 +1340,69 @@ def when(value) -> str:
 def channel_bar() -> str:
     if not CHANNEL.get():
         return ""
-    return (
-        "<div class='channel-bar'>"
-        "为保障记忆服务通畅，本窗口可隐藏或最小化，请勿关闭。关闭本窗口，本机AGENT将无法连接ROGMEM记忆中枢！"
-        "</div>"
-    )
+    return """<div class="channel-bar"><span>为保障记忆服务通畅，本窗口可隐藏或最小化，请勿关闭。关闭本窗口，本机AGENT将无法连接ROGMEM记忆中枢！<strong id="channel-status" role="status"></strong></span><button type="button" class="channel-hide" id="hide-channel-page">隐藏本页</button></div>
+<script>
+(function () {
+  var btn = document.getElementById("hide-channel-page");
+  if (!btn) return;
+  var status = document.getElementById("channel-status");
+  var door = "http://127.0.0.1:18780";
+  async function local(path, method) {
+    var init = {method: method, mode: "cors", credentials: "omit", targetAddressSpace: "loopback"};
+    if (window.AbortSignal && AbortSignal.timeout) init.signal = AbortSignal.timeout(20000);
+    var req;
+    try {
+      req = new Request(door + path, init);
+    } catch (err) {
+      // Some WebViews reject the newer enum. A bare URL would silently become a GET.
+      delete init.targetAddressSpace;
+      req = new Request(door + path, init);
+    }
+    var res = await fetch(req);
+    if (!res.ok) throw new Error("door");
+    return res.json();
+  }
+  btn.addEventListener("click", async function () {
+    if (btn.disabled) return;
+    var release;
+    btn.disabled = true;
+    btn.textContent = "正在隐藏…";
+    status.textContent = "";
+    try {
+      var doc;
+      try { doc = window.top.document; } catch (err) {
+        throw {detail: "无法识别外层窗口，请在极空间远程访问专窗中操作，或手动最小化。"};
+      }
+      var who = await local("/client/whoami", "GET");
+      if (!who || who.page_marker !== true) {
+        throw {detail: "请更新本机 rogmem 插件，确认本机门口已换新版再重试。"};
+      }
+      // A title shared by two windows (or the channel cookie) cannot identify this click.
+      var bytes = crypto.getRandomValues(new Uint8Array(16));
+      var marker = "ROGMEM [" + Array.from(bytes, b => b.toString(16).padStart(2, "0")).join("") + "]";
+      var original = doc.title;
+      var href = doc.URL;
+      doc.title = marker;
+      release = function restore() {
+        window.removeEventListener("pagehide", restore);
+        if (doc.URL === href && doc.title === marker) doc.title = original;
+        release = null;
+      };
+      window.addEventListener("pagehide", release);
+      var data = await local("/client/hide-page?title=" + encodeURIComponent(marker), "POST");
+      if (!data || !data.ok || data.hidden !== 1 || data.tray !== true) {
+        throw {detail: (data && data.detail) || "未确认窗口和托盘状态，请检查本机插件后重试。"};
+      }
+    } catch (err) {
+      status.textContent = (err && err.detail) || "连不上本机插件。请确认门口已运行，并在网站设置中允许本地网络访问后重试。";
+    } finally {
+      if (release) release();
+      btn.disabled = false;
+      btn.textContent = "隐藏本页";
+    }
+  });
+})();
+</script>"""
 
 
 def _nav_model_health() -> str:
@@ -1390,8 +1448,19 @@ def _plugin_nudge_title(gap: dict) -> str:
     return f"本机 rogmem 插件是 {reported}，中枢最新是 {latest}"
 
 
+_PLUGIN_NUDGE_ICON = (
+    '<svg class="plugin-nudge-icon" viewBox="0 0 24 24" width="16" height="16" fill="none" '
+    'stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" '
+    'aria-hidden="true" focusable="false">'
+    '<circle cx="12" cy="12" r="9.25"/>'
+    '<path d="m8.25 12 3.75-3.75 3.75 3.75"/>'
+    '<path d="M12 16.25V8.5"/>'
+    "</svg>"
+)
+
+
 def _nav_plugin_nudge() -> str:
-    """A small mark before the version, only when this computer's plugin is behind."""
+    """An update icon before the version, only when this computer's plugin is behind."""
     viewer_id, viewer_name = VIEWER.get()
     if not viewer_id and not viewer_name:
         return ""
@@ -1406,7 +1475,7 @@ def _nav_plugin_nudge() -> str:
     title = _plugin_nudge_title(gap)
     return (
         '<button type="button" id="nav-plugin-update" class="plugin-nudge" '
-        f'aria-label="本机插件需要更新" title="{esc(title)}"></button>'
+        f'aria-label="本机插件需要更新" title="{esc(title)}">{_PLUGIN_NUDGE_ICON}</button>'
     )
 
 
@@ -1451,6 +1520,7 @@ def _plugin_update_script() -> str:
     bundle = json.dumps(shown)
     template = json.dumps(text, ensure_ascii=False)
     door = json.dumps(_LOCAL_INSTALLER)
+    nudge_icon = json.dumps(_PLUGIN_NUDGE_ICON)
     return f"""<script id="plugin-update-script">
 (function () {{
   var bundleRev = {bundle};
@@ -1498,6 +1568,7 @@ def _plugin_update_script() -> str:
     btn.className = "plugin-nudge";
     btn.setAttribute("aria-label", "本机插件需要更新");
     btn.title = nudgeTitle(gap);
+    btn.innerHTML = {nudge_icon};
     btn.onclick = openPluginUpdate;
     var parent = ver.parentNode;
     if (!parent) return;
@@ -2106,11 +2177,15 @@ header .ver-slot {{ margin-left: auto; display: inline-flex; align-items: center
 header .ver-slot .ver {{ margin-left: 0; }}
 header .plugin-nudge {{
   position: relative; flex: none; box-sizing: border-box;
-  width: 10px; height: 10px; min-height: 10px; padding: 0;
-  border: 0; border-radius: 50%; cursor: pointer;
-  background: var(--status-icon-warning);
+  display: inline-grid; place-items: center;
+  width: 20px; height: 20px; min-width: 20px; min-height: 20px; padding: 0; line-height: 0;
+  border: 0; border-radius: 6px; cursor: pointer;
+  background: transparent; color: var(--warning-text);
 }}
-header .plugin-nudge::after {{ content: ""; position: absolute; inset: -8px; border-radius: 50%; }}
+header .plugin-nudge::after {{ content: ""; position: absolute; inset: -6px -4px; border-radius: 8px; }}
+header .plugin-nudge:hover {{ background: var(--surface-hover); color: var(--warning-text); }}
+header .plugin-nudge:focus-visible {{ outline: 2px solid var(--focus-color); outline-offset: 2px; }}
+header .plugin-nudge .plugin-nudge-icon {{ display: block; width: 16px; height: 16px; }}
 header .model-health {{
   position: relative; flex: none; box-sizing: border-box;
   width: 10px; height: 10px; min-height: 10px;
@@ -2740,7 +2815,7 @@ button, .btn {{
   transition: background-color .15s ease, border-color .15s ease, color .15s ease, transform .15s ease;
 }}
 button:hover, .btn:hover {{ background: var(--primary-hover); text-decoration: none; }}
-button:active:not(:disabled):not(.lamp):not(.nav-fold):not(.nav-search):not(.toc-tab):not(.rev-tick):not(.pick-face):not(.pick-item):not(.nas-row):not(.nas-jump):not([role="menuitem"]),
+button:active:not(:disabled):not(.lamp):not(.nav-fold):not(.nav-search):not(.toc-tab):not(.rev-tick):not(.pick-face):not(.pick-item):not(.nas-row):not(.nas-jump):not([role="menuitem"]):not(.plugin-nudge),
 .btn:active {{ transform: scale(0.97); }}
 button:disabled, .btn:disabled {{ opacity: .45; cursor: not-allowed; }}
 button.quiet, .btn.quiet {{ background: var(--surface-base); color: var(--text-primary); border: 1px solid var(--border); }}
@@ -2821,7 +2896,11 @@ body.graph-screen header, body.graph-screen .channel-bar {{ flex: none; }}
 body.graph-screen main {{ flex: 1; min-height: 0; padding: 0; overflow: hidden; align-items: stretch; gap: 0; }}
 body.graph-screen .content {{ display: flex; flex-direction: column; height: 100%; min-height: 0; }}
 body.graph-screen #graph {{ flex: 1; width: 100%; height: auto; min-height: 0; }}
-.channel-bar {{ padding: 8px 16px; background: var(--notice-bg); color: var(--notice-text); border-bottom: 1px solid var(--notice-border); font-size: 13px; line-height: 1.5; }}
+.channel-bar {{ display: flex; align-items: center; gap: 12px; padding: 8px 16px; background: var(--notice-bg); color: var(--notice-text); border-bottom: 1px solid var(--notice-border); font-size: 13px; line-height: 1.5; }}
+.channel-bar span {{ flex: 1; min-width: 0; }}
+#channel-status:not(:empty) {{ display: block; }}
+.channel-bar .channel-hide {{ flex: none; margin-left: auto; min-height: 28px; padding: 2px 10px; font-size: 13px; background: transparent; color: var(--notice-text); border: 1px solid var(--notice-border); white-space: nowrap; }}
+.channel-bar .channel-hide:hover {{ background: color-mix(in srgb, var(--notice-text) 8%, transparent); }}
 form.inline {{ display: inline; }}
 tr.draft input {{ width: 100%; }}
 .about {{ padding: 0; border-top: 3px solid var(--brand); overflow: hidden; }}
@@ -3074,7 +3153,7 @@ html.rogmem-loading #rogmem-progress .bar {{
   .ov-figures, .ov-figures.three {{ grid-template-columns: 1fr; }}
   .ov-figures > div + div {{ border-left: 0; border-top: 1px solid var(--border); }}
 }}
-/* 顶部导航响应式（规格：docs/superpowers/specs/2026-11-12-responsive-top-navigation-design.md）
+/* 顶部导航响应式
    渐进增强：hide-desktop-nav / show-hamburger 一律挂在 html.nav-drawer-ready 下，
    JS 初始化失败或宿主不支持 <dialog> 时，退化为原生 <nav> 横排 + ≤760px 横滚现状。 */
 @media (max-width: 860px) {{
@@ -5168,6 +5247,7 @@ def source_detail(row: dict, statements: list[dict], mate: dict | None, origin: 
             ("同回合", mate_link),
         ]
     clock = _clock_note(row) if origin != "file" else ""
+    coverage_html = _coverage_note(row)
     cited = row.get("_cited")
     if cited is None:
         cited = _cited_from_statements(statements)
@@ -5201,10 +5281,30 @@ def source_detail(row: dict, statements: list[dict], mate: dict | None, origin: 
 <div class='panel'>
 {_meta_table(pairs)}
 {clock}
+{coverage_html}
 <nav class='wiki-tabs'>{section_tabs}</nav>
 {switched}
 </div>"""
     return page(title, origin, body)
+
+
+def _coverage_note(row: dict) -> str:
+    """Uncovered slices stay visible after markdown landing writes coverage=pages."""
+    coverage = row.get("coverage") or ""
+    uncovered = row.get("_uncovered_chunks") or []
+    if uncovered and coverage in {"partial", "pages"}:
+        items = "".join(
+            f"<li>片段 {esc(chunk.get('seq'))}：{esc(chunk.get('text'))}</li>" for chunk in uncovered
+        )
+        return (
+            "<p>已有结晶，还有切片没被引文盖住</p>"
+            f"<p>尚未覆盖的切片</p><ul>{items}</ul>"
+        )
+    if coverage == "complete" or (coverage == "pages" and not uncovered):
+        return "<p>应盖住的切片都已有落点</p>"
+    if coverage in {"partial", "pages"}:
+        return "<p>覆盖未齐</p>"
+    return ""
 
 
 def _clock_note(row: dict) -> str:
@@ -6822,7 +6922,7 @@ _PLUGIN_LABELS = {"current": "最新", "outdated": "落后", "incompatible": "�
 
 def _plugin_cell(row: dict) -> str:
     """The plugin this host last reported, against the hub's. Only enabled hosts are judged."""
-    if row.get("status") != "启用":
+    if row.get("status") != "启用" or str(row.get("id")).startswith("remote-"):
         return "<td>—</td>"
     status = str(row.get("plugin_status") or "unreported")
     label = _PLUGIN_LABELS.get(status, status)
@@ -6838,7 +6938,7 @@ def _plugin_cell(row: dict) -> str:
 
 def plugin_fleet_summary(rows: list[dict]) -> dict:
     """How many enabled hosts run the hub's plugin. Drives the banner, not a browser flag."""
-    enabled = [row for row in rows if row.get("status") == "启用"]
+    enabled = [row for row in rows if row.get("status") == "启用" and not str(row.get("id")).startswith("remote-")]
     behind = [row for row in enabled if (row.get("plugin_status") or "unreported") != "current"]
     devices = sorted({str(row.get("device_base") or row.get("device_name") or "") for row in behind} - {""})
     return {"enabled": len(enabled), "behind": len(behind), "devices": devices}
@@ -6982,6 +7082,8 @@ def _host_operation(row: dict) -> str:
             confirm="确认停止授权",
             quiet=True,
         )
+        if agent_id.startswith("remote-"):
+            import_btn = ""
         return f"<span class='host-actions'>{import_btn}{disable_btn}</span>"
     if status == "待领取":
         return f"<span class='host-actions'><span class='muted'>等待领取</span>{_reject_button(row)}</span>"
@@ -7318,6 +7420,79 @@ def skills_page(rows: list[dict], *, sort: str = "", order: str = "", q: str = "
     return page("共享技能", "skills", bar + table + _SKILL_BAR_JS)
 
 
+_REMOTE_MCP = r"""
+<details class="panel" id="remote-mcp">
+<summary>远程 MCP</summary>
+<p class="note">仅配对自己信任的服务器。转交服务能看到请求和返回的记忆。每台电脑、每个云端智能体分别签发，停用和恢复请在宿主列表操作。</p>
+<form class="filters">
+<label>云端入口<input name="endpoint" type="url" placeholder="https://域名/mcp" autocomplete="off" required></label>
+<button type="submit">配对</button><button type="button" class="quiet" data-toggle hidden></button>
+</form>
+<p class="note" role="status"></p>
+<div hidden data-paired>
+<label>云端只需配置此公钥 <input readonly data-public size="65"></label>
+<form class="filters">
+<label>客户端名称<input name="label" maxlength="64" required></label><button type="submit">签发独立凭证</button>
+</form>
+<div hidden data-once>
+<p>仅显示这一次。把地址和两个请求头填入客户端的安全配置，不要发到聊天中。</p>
+<textarea readonly rows="4" autocomplete="off" spellcheck="false"></textarea>
+<button type="button" class="quiet" data-clear>已保存，清除显示并刷新列表</button>
+</div></div></details>
+<script>
+(() => {
+  const panel = document.querySelector("#remote-mcp");
+  const [pair, issue] = panel.querySelectorAll("form");
+  const state = panel.querySelector('[role="status"]'), toggle = panel.querySelector("[data-toggle]");
+  const once = panel.querySelector("[data-once]"), output = once.querySelector("textarea");
+  const clear = () => { output.value = ""; once.hidden = true; };
+  window.addEventListener("pagehide", clear);
+  panel.querySelector("[data-clear]").onclick = () => { clear(); location.reload(); };
+  const hex = bytes => Array.from(bytes, v => v.toString(16).padStart(2,"0")).join("");
+  async function run(action) {
+    clear();
+    if (location.protocol !== "https:") { state.textContent = "请通过 HTTPS 管理入口操作。"; return; }
+    const data = {action}, buttons = panel.querySelectorAll("button");
+    buttons.forEach(b => b.disabled = true);
+    try {
+      let token;
+      if (action === "pair") data.url = pair.elements.endpoint.value;
+      if (action === "issue") {
+        data.label = issue.elements.label.value;
+        token = "rm_remote_" + hex(crypto.getRandomValues(new Uint8Array(32)));
+        data.digest = hex(new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(token))));
+      }
+      const r = await fetch("/admin/api/remote-mcp", {method:"POST", redirect:"error",
+        headers:{"Content-Type":"application/json"}, body:JSON.stringify(data)});
+      const value = await r.json();
+      if (!r.ok) { state.textContent = value.error || "操作失败"; return; }
+      state.textContent = value.enabled ? "已启用，等待云端接受公钥或客户端验证。" : "远程连接已关闭。";
+      pair.elements.endpoint.value = value.url;
+      pair.elements.endpoint.readOnly = pair.querySelector("button").hidden = value.enabled;
+      toggle.hidden = !value.public;
+      toggle.textContent = value.enabled ? "停用连接" : "恢复连接";
+      toggle.onclick = () => {
+        if (!value.enabled || confirm("停用所有客户端的远程连接？")) run(value.enabled ? "disable" : "enable");
+      };
+      panel.querySelector("[data-paired]").hidden = !value.enabled;
+      panel.querySelector("[data-public]").value = value.public;
+      if (token) {
+        output.value = value.url + "\nAuthorization: Bearer " + token + "\nX-Rogmem-Device: " + value.device;
+        once.hidden = false;
+      }
+    } catch { state.textContent = "操作失败，请检查网络并重新登录。"; }
+    finally { buttons.forEach(b => b.disabled = false); }
+  }
+  panel.ontoggle = () => { if (panel.open) run("status"); else clear(); };
+  pair.onsubmit = e => {
+    e.preventDefault();
+    if (toggle.hidden || confirm("重新配对将更换公钥，旧客户端需要重新签发。继续？")) run("pair");
+  };
+  issue.onsubmit = e => { e.preventDefault(); run("issue"); };
+})();
+</script>"""
+
+
 def hosts_page(rows: list[dict], fleet: dict | None = None, filters: dict | None = None) -> str:
     fleet = fleet or {"rows": [], "facets": {"devices": [], "agents": []}, "viewer_known": False}
     filters = filters or {}
@@ -7447,6 +7622,7 @@ def hosts_page(rows: list[dict], fleet: dict | None = None, filters: dict | None
 <button type="button" id="update-hosts" class="quiet row-end">更新宿主插件</button>
 <button type="button" id="add-host">添加宿主</button>
 </form>
+{_REMOTE_MCP}
 <div class="note" id="update-hosts-note"{'' if summary['behind'] else ' hidden'}>中枢的 rogmem 插件是 <code>{HOST_BUNDLE_REV}</code>。{summary['behind']} 个已启用宿主不是这个版本{('（' + '、'.join(esc(name) for name in summary['devices']) + '）') if summary['devices'] else ''}。点「更新宿主插件」，把提示贴给那台电脑上任意一个宿主；或在那台电脑上运行 <code>python -m rogmem plugin update</code>。</div>
 <div class="host-fleet-wrap" style="overflow-x:auto;width:100%;max-width:calc(100vw - 2rem);box-sizing:border-box;-webkit-overflow-scrolling:touch;"><table id="host-fleet" data-viewer="{viewer}" style="min-width:860px;"><tr>{_host_head()}</tr>{''.join(fleet_rows)}</table></div>
 <div id="add-host-modal" class="modal" hidden>
@@ -11303,6 +11479,8 @@ def _about_line_html(release: dict) -> str:
     last_fail = str(release.get("last_fail_at") or "")
     last_success = str(release.get("last_success_at") or release.get("checked_at") or "")
     last_success_tag = str(release.get("last_success_tag") or release.get("latest") or "")
+    repository = str(release.get("repository") or "")
+    cached_only = release.get("cached_only")
 
     def _code_span(prefix: str, tag: str) -> str:
         return f"{esc(prefix)}<code>{esc(tag)}</code>"
@@ -11324,11 +11502,25 @@ def _about_line_html(release: dict) -> str:
     if freshness == "fresh" and relation_text:
         state_kind = " due" if relation_text == "有新版本" else ""
         state = f"<span class='about-state{state_kind}'>{esc(relation_text)}</span>"
+    elif freshness == "snapshot" and release.get("snapshot_relation"):
+        state = f"<span class='about-state'>核对时：{esc(release['snapshot_relation'])}</span>"
+    action = "重新读取快照" if cached_only else "检查更新"
     refresh = (
         "<button type='button' class='quiet' data-release-refresh "
-        "onclick=\"refreshRelease(event)\">检查更新</button>"
+        f"onclick=\"refreshRelease(event)\">{action}</button>"
     )
     hint_parts = []
+    if cached_only:
+        hint_parts.append(
+            f"<span class='about-hint about-muted'>{esc(repository)} · 发布机快照，非实时。"
+            "重新核对请在已授权的发布机运行 announce.py --sync-only。</span>"
+        )
+    elif repository:
+        hint_parts.append(f"<span class='about-hint about-muted'>GitHub · {esc(repository)}</span>")
+    elif release.get("custom_manifest"):
+        host = release.get("source_url")
+        label = f"自定义清单 · {esc(host)}" if host else "自定义清单"
+        primary = f"<span class='about-hint'>{label}（非 GitHub 直查）</span>" + primary
     if freshness == "stale" and fail_detail:
         if last_fail:
             hint_parts.append(
@@ -11344,15 +11536,24 @@ def _about_line_html(release: dict) -> str:
                 f"<time data-utc=\"{esc(last_success)}\">{esc(last_success)}</time>"
                 "</span>"
             )
-    elif freshness == "fresh" and last_success:
+    elif freshness in ("fresh", "snapshot") and last_success:
         hint_parts.append(
             "<span class='about-hint about-muted'>核对于 "
             f"<time data-utc=\"{esc(last_success)}\">{esc(last_success)}</time>"
             "</span>"
         )
-    elif kind == "config_missing":
+    elif last_fail:
         hint_parts.append(
-            "<span class='about-hint about-muted'>在基础设置里填入发布核对源 URL 以开启核对。</span>"
+            "<span class='about-hint about-muted'>上次失败 "
+            f"<time data-utc=\"{esc(last_fail)}\">{esc(last_fail)}</time></span>"
+        )
+    snapshot = release.get("publisher_snapshot")
+    if snapshot:
+        when = snapshot["last_success_at"] or snapshot["last_fail_at"]
+        hint_parts.append(
+            f"<span class='about-hint about-muted'>{esc(snapshot['repository'])} · 发布机快照："
+            f"{esc(snapshot['display'])} <time data-utc=\"{esc(when)}\">{esc(when)}</time>"
+            f" {esc(snapshot['fail_detail'])}</span>"
         )
     hint = "".join(hint_parts)
     return (
@@ -11377,16 +11578,22 @@ window.refreshRelease = async function(event){
       method:'POST', headers:{'Content-Type':'application/json'}, body:'{}'
     });
     if (resp.status === 401) { location = '/admin/login'; return; }
+    if (!resp.ok) throw new Error();
     var data = await resp.json();
-    if (data && data.html) {
-      var line = document.querySelector('.about-line');
-      if (line) {
-        line.innerHTML = data.html;
-        if (typeof window.formatShanghaiTimes === 'function') {
-          window.formatShanghaiTimes(line);
-        }
+    if (!data || !data.html) throw new Error();
+    var line = document.querySelector('.about-line');
+    if (line) {
+      line.innerHTML = data.html;
+      if (data.inflight || data.cooled) {
+        line.append(document.createTextNode(data.inflight ? '正在核对，请稍后刷新' : '刚刚核对过，稍后再试'));
+      }
+      if (typeof window.formatShanghaiTimes === 'function') {
+        window.formatShanghaiTimes(line);
       }
     }
+  } catch (_) {
+    var line = document.querySelector('.about-line');
+    if (line && btn) line.replaceChildren('读取核对结果失败，请重试。', btn);
   } finally {
     btn = document.querySelector('[data-release-refresh]');
     if (btn) btn.disabled = false;

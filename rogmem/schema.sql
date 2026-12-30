@@ -71,7 +71,8 @@ CREATE TABLE IF NOT EXISTS source_openings (
   kind TEXT NOT NULL DEFAULT '',
   event_at TEXT NOT NULL DEFAULT '',
   project_ref TEXT NOT NULL DEFAULT '',
-  excerpt TEXT NOT NULL DEFAULT ''
+  excerpt TEXT NOT NULL DEFAULT '',
+  session_id TEXT NOT NULL DEFAULT ''
 );
 
 CREATE INDEX IF NOT EXISTS source_openings_recent

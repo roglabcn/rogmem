@@ -20,9 +20,10 @@ import urllib.error
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from socketserver import TCPServer
 from urllib.request import Request
 
-from rogmem import win_console
+from rogmem import plugin, win_console
 from rogmem.hermes_memory import stable_seq, work_repository
 
 FIXED_FORWARD_PORT = 18780
@@ -1403,7 +1404,7 @@ def _registered_hook_commands(home: Path, program: str) -> list[str]:
     if program == "Hermes":
         path = hermes_home(home) / "config.yaml"
         try:
-            text = path.read_text(encoding="utf-8")
+            text = path.read_text(encoding="utf-8-sig")
         except OSError:
             return []
         for raw in _registered_hook_commands_from_yaml(text):
@@ -1413,7 +1414,7 @@ def _registered_hook_commands(home: Path, program: str) -> list[str]:
     if path is None:
         return []
     try:
-        data = json.loads(path.read_text(encoding="utf-8") or "{}")
+        data = json.loads(path.read_text(encoding="utf-8-sig") or "{}")
     except (OSError, json.JSONDecodeError):
         return []
     hooks = data.get("hooks") if isinstance(data, dict) else None
@@ -2152,7 +2153,7 @@ def _door_credentials(home: Path | None) -> tuple[str, str]:
     return "", ""
 
 
-def _core_parts(body: bytes | None, headers: dict[str, str]) -> tuple[str, str, int, str]:
+def _core_parts(body: bytes | None, headers: dict[str, str]) -> tuple[str, str, int, str, str]:
     """Device plus the arguments that change an opening packet. The plugin header does not."""
     device = ""
     for key, value in headers.items():
@@ -2170,12 +2171,13 @@ def _core_parts(body: bytes | None, headers: dict[str, str]) -> tuple[str, str, 
         project = str(args.get("project") or "")
         before = str(args.get("before") or "")
     except (ValueError, UnicodeDecodeError, AttributeError, TypeError):
-        return device, "", 0, ""
+        return device, "", 0, "", ""
     try:
         budget = int(args.get("budget") or 0)
     except (TypeError, ValueError):
         budget = 0
-    return device, project, budget, before
+    exclude_session = str(args.get("exclude_session") or "")
+    return device, project, budget, before, exclude_session
 
 
 def _rpc_id(body: bytes | None):
@@ -2334,6 +2336,21 @@ class _ResponseStarted(OSError):
     """Bytes already reached the client. No hop may append to a committed stream."""
 
 
+class _LoopbackServer(ThreadingHTTPServer):
+    """A numeric loopback bind must not wait for reverse DNS before listen()."""
+
+    def server_bind(self) -> None:
+        if win_console.is_windows():
+            import socket
+
+            # Winsock REUSEADDR can create two live listeners. The door that
+            # wins this bind must be the sole owner, even across wheel versions.
+            self.allow_reuse_address = self.allow_reuse_port = False
+            self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        TCPServer.server_bind(self)
+        self.server_name, self.server_port = self.server_address[:2]
+
+
 class _Proxy(BaseHTTPRequestHandler):
     target = 0
     home: Path | None = None
@@ -2357,24 +2374,60 @@ class _Proxy(BaseHTTPRequestHandler):
 
     def do_OPTIONS(self):  # noqa: N802
         path = self.path.split("?", 1)[0]
-        if path not in {"/client/whoami", "/client/hosts"}:
+        if path not in {"/client/whoami", "/client/hosts", "/client/hide-page", "/client/show-page"}:
             self.send_response(404)
             self.end_headers()
             return
         self.send_response(204)
         self.send_header("Access-Control-Allow-Origin", "*")
         self.send_header("Access-Control-Allow-Private-Network", "true")
-        self.send_header("Access-Control-Allow-Methods", "GET, OPTIONS")
+        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
         self.send_header("Access-Control-Allow-Headers", "*")
         self.send_header("Content-Length", "0")
         self.end_headers()
 
+    def _channel_window(self, path: str) -> None:
+        length = int(self.headers.get("Content-Length", "0") or "0")
+        if length > 0:
+            self.rfile.read(length)
+        if self.command != "POST":
+            self.send_response(405)
+            self.send_header("Allow", "POST")
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.send_header("Access-Control-Allow-Private-Network", "true")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        from urllib.parse import parse_qs, urlsplit
+
+        from rogmem import channel_conceal
+
+        try:
+            if path == "/client/hide-page":
+                port = int(self.server.server_address[1])
+                title = (parse_qs(urlsplit(self.path).query).get("title") or [""])[0]
+                # The desktop shortcut has no browser Origin or title. A stale
+                # page must never be interpreted as that shortcut.
+                if (title or self.headers.get("Origin")) and not channel_conceal.page_marker(title):
+                    self._send_json({"ok": False, "hidden": 0, "tray": False, "detail": "请刷新页面后重试。"})
+                    return
+                payload = channel_conceal.hide_page(f"http://127.0.0.1:{port}/client/show-page", title)
+            else:
+                payload = channel_conceal.show_page()
+        except Exception:
+            # Say what happened instead of letting the button fall back to a
+            # generic "没有藏起来": the window is untouched in this branch.
+            payload = {"ok": False, "hidden": 0, "tray": False, "detail": "本机隐藏服务异常，窗口未改动"}
+        self._send_json(payload)
+
     def _forward(self):
         path = self.path.split("?", 1)[0]
+        if path in {"/client/hide-page", "/client/show-page"}:
+            self._channel_window(path)
+            return
         if path == "/client/whoami":
-            from rogmem import plugin
-
-            self._send_json({**viewer_identity(self.home), "plugin": plugin.version()})
+            self._send_json({**viewer_identity(self.home), "plugin": self.loaded_plugin,
+                             "page_marker": True, "from_wheel": plugin.FROM_WHEEL})
             return
         if path == "/client/hosts":
             self._send_json(cached_local_host_scan(self.home))
@@ -2493,6 +2546,41 @@ class _Proxy(BaseHTTPRequestHandler):
                 _binding_snapshot = (now, found)
         return found
 
+    def _forget_binding(self, origin: str = "") -> None:
+        """Drop a remembered local binding. A dead listener must not hide the next scan."""
+        global _binding_snapshot
+        wanted = (origin or "").strip().rstrip("/")
+        with _binding_lock:
+            cached = _binding_snapshot
+            if not cached:
+                return
+            held = str(cached[1] or "").strip().rstrip("/")
+            if not wanted or held == wanted:
+                _binding_snapshot = None
+
+    def _follow_binding(self, body: bytes | None, headers: dict[str, str], *, buffered: bool):
+        """Try a local same-hub listener. A stale cache is dropped and scanned once more."""
+        found = self._another_binding()
+        if not found:
+            return None
+        attempts = [found]
+        for origin in attempts:
+            try:
+                if buffered:
+                    return self._buffered_hop(origin, 0, True, body, headers)
+                self._copy_hop(origin, 0, True, body, headers)
+                return True
+            except (_ResponseStarted, _Delivered):
+                raise
+            except Exception:
+                self._forget_binding(origin)
+                again = self._another_binding()
+                if again and again.rstrip("/") != origin.rstrip("/") and again not in attempts:
+                    attempts.append(again)
+                    continue
+                raise
+        return None
+
     def _copy_hop(self, origin: str, target: int, cached: bool, body: bytes | None, headers: dict[str, str]) -> None:
         """Stream one hop. A shortcut that accepts and stays silent is not a live door."""
         upstream, host_header = self._dial(origin, target)
@@ -2559,8 +2647,8 @@ class _Proxy(BaseHTTPRequestHandler):
         return str(params.get("name") or "").strip() if isinstance(params, dict) else ""
 
     def _core_key(self, body: bytes | None, headers: dict[str, str]) -> str:
-        device, project, budget, before = _core_parts(body, headers)
-        return "\n".join((device, "core", project, str(budget), before))
+        device, project, budget, before, exclude_session = _core_parts(body, headers)
+        return "\n".join((device, "core", project, str(budget), before, exclude_session))
 
     def _write_bytes(self, raw: bytes) -> None:
         try:
@@ -2619,12 +2707,13 @@ class _Proxy(BaseHTTPRequestHandler):
                 return self._buffered_hop(origin, target, cached, body, headers)
             except Exception as exc:  # noqa: BLE001
                 last = exc
-        found = self._another_binding()
-        if found:
-            try:
-                return self._buffered_hop(found, 0, True, body, headers)
-            except Exception as exc:  # noqa: BLE001
-                last = exc
+        try:
+            raw = self._follow_binding(body, headers, buffered=True)
+        except Exception as exc:  # noqa: BLE001
+            last = exc
+            raw = None
+        if isinstance(raw, (bytes, bytearray)):
+            return bytes(raw)
         raise last or OSError("没有找到这份中枢")
 
     def _finish_fetch(self, key: str, event: threading.Event, body: bytes | None, headers: dict[str, str]) -> bytes:
@@ -2666,7 +2755,7 @@ class _Proxy(BaseHTTPRequestHandler):
         off to the side. Only the first time this door has nothing does the
         caller wait, and every concurrent caller shares that one fetch.
         """
-        _device, project, _budget, before = _core_parts(body, headers)
+        _device, project, _budget, before, _exclude = _core_parts(body, headers)
         _note_opening_project(project)
         key = self._core_key(body, headers)
         request_id = _rpc_id(body)
@@ -2715,18 +2804,18 @@ class _Proxy(BaseHTTPRequestHandler):
                 return
             except Exception as exc:  # noqa: BLE001
                 last = exc
-        found = self._another_binding()
-        if found:
-            try:
-                self._copy_hop(found, 0, True, body, headers)
-                return
-            except _ResponseStarted:
-                return
-            except _Delivered as exc:
-                self._fail(504, exc)
-                return
-            except Exception as exc:  # noqa: BLE001
-                last = exc
+        try:
+            followed = self._follow_binding(body, headers, buffered=False)
+        except _ResponseStarted:
+            return
+        except _Delivered as exc:
+            self._fail(504, exc)
+            return
+        except Exception as exc:  # noqa: BLE001
+            last = exc
+            followed = None
+        if followed:
+            return
         self._fail(502, last or OSError("没有找到这份中枢"))
 
     def do_GET(self):  # noqa: N802
@@ -2766,6 +2855,7 @@ def forward(listen: int, target: int, home: Path | None = None, hub: str = "") -
         "BoundProxy",
         (_Proxy,),
         {
+            "loaded_plugin": plugin.version(),
             "target": target,
             "origin": "",
             "hub": (hub or "").strip(),
@@ -2775,9 +2865,20 @@ def forward(listen: int, target: int, home: Path | None = None, hub: str = "") -
             "cached_origin": "",
         },
     )
-    server = ThreadingHTTPServer(("127.0.0.1", listen), handler)
+    server = _LoopbackServer(("127.0.0.1", listen), handler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     threading.Thread(target=_warm_core_loop, args=(home, listen), daemon=True, name="rogmem-core-warm").start()
+    # The door is the single owner of visibility. On every start, align the
+    # in-memory service with the durable state: if a window is still hidden,
+    # the tray recovery channel must come back with this process.
+    try:
+        from rogmem import channel_conceal
+
+        channel_conceal.reconcile(
+            channel_conceal.shared_service(f"http://127.0.0.1:{listen}/client/show-page")
+        )
+    except Exception:
+        pass
     return server
 
 
@@ -3026,6 +3127,7 @@ def forward_origin(listen: int, origin: str, home: Path | None = None, hub: str 
         "BoundProxy",
         (_Proxy,),
         {
+            "loaded_plugin": plugin.version(),
             "target": 0,
             "origin": origin.strip().rstrip("/"),
             "hub": (hub or "").strip(),
@@ -3035,9 +3137,20 @@ def forward_origin(listen: int, origin: str, home: Path | None = None, hub: str 
             "cached_origin": "",
         },
     )
-    server = ThreadingHTTPServer(("127.0.0.1", listen), handler)
+    server = _LoopbackServer(("127.0.0.1", listen), handler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     threading.Thread(target=_warm_core_loop, args=(home, listen), daemon=True, name="rogmem-core-warm").start()
+    # The door is the single owner of visibility. On every start, align the
+    # in-memory service with the durable state: if a window is still hidden,
+    # the tray recovery channel must come back with this process.
+    try:
+        from rogmem import channel_conceal
+
+        channel_conceal.reconcile(
+            channel_conceal.shared_service(f"http://127.0.0.1:{listen}/client/show-page")
+        )
+    except Exception:
+        pass
     return server
 
 

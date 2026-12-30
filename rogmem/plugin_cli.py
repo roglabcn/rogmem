@@ -7,6 +7,7 @@ The hub is the source. An update downloads /host-client.whl from the door this c
 already uses (the same identity check the bootstrap does), installs it into the Python
 that runs the hooks, then runs the *new* code to rewrite rules, hooks, the Hermes provider
 and the door launcher. No key is minted, no config is reset, no memory data moves.
+--plugin-only instead requires reusable host artifacts and leaves registrations alone.
 """
 
 from __future__ import annotations
@@ -48,6 +49,82 @@ def _hub_identity(door: str) -> str:
     return str(data.get("hub") or "") if isinstance(data, dict) else ""
 
 
+GUARDIAN_TASK = "RogMem Door Guardian"
+
+
+def _wheel_guardian() -> bytes | None:
+    """The guardian bytes shipped in the wheel this interpreter has installed."""
+    try:
+        from installer import rogmem_installer as inst
+
+        return (Path(inst.__file__).resolve().parent / "door_guardian.py").read_bytes()
+    except OSError:
+        return None
+
+
+def guardian_state(home: Path) -> str:
+    """current | outdated | absent: does the deployed guardian match the plugin?
+
+    The guardian is part of the plugin (one wheel, one version). A machine that
+    was enrolled before it shipped in the wheel has a stale hand-deployed copy;
+    without this check the two halves of a feature silently disagree.
+    """
+    want = _wheel_guardian()
+    if want is None:
+        return "absent"
+    try:
+        got = (Path(home) / ".rogmem" / "door_guardian.py").read_bytes()
+    except OSError:
+        return "absent"
+    return "current" if got == want else "outdated"
+
+
+def _guardian_task_exists() -> bool:
+    if not win_console.is_windows():
+        return False
+    try:
+        return win_console.silent_run(
+            ["schtasks", "/Query", "/TN", GUARDIAN_TASK], timeout=8
+        ).returncode == 0
+    except Exception:
+        return False
+
+
+def _restart_guardian_task() -> bool:
+    """A changed guardian only takes effect when the scheduled task reloads it."""
+    if not _guardian_task_exists():
+        return False
+    try:
+        win_console.silent_run(["schtasks", "/End", "/TN", GUARDIAN_TASK], timeout=8)
+        return win_console.silent_run(
+            ["schtasks", "/Run", "/TN", GUARDIAN_TASK], timeout=8
+        ).returncode == 0
+    except Exception:
+        return False
+
+
+def install_guardian(home: Path) -> str:
+    """Deploy the wheel's guardian under ~/.rogmem and reload its task if changed."""
+    want = _wheel_guardian()
+    if want is None:
+        return "absent"
+    dest = Path(home) / ".rogmem" / "door_guardian.py"
+    try:
+        if dest.read_bytes() == want:
+            return "current"
+    except OSError:
+        pass
+    try:
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        temp = dest.with_name(dest.name + ".tmp")
+        temp.write_bytes(want)
+        os.replace(temp, dest)
+    except OSError:
+        return "failed"
+    exists = _guardian_task_exists()
+    return "updated" if (not exists or _restart_guardian_task()) else "restart-failed"
+
+
 def status(home: Path, door: str = DOOR, verify: bool = True) -> dict:
     from rogmem import plugin
 
@@ -83,6 +160,8 @@ def status(home: Path, door: str = DOOR, verify: bool = True) -> dict:
             for row in rows
         ]
         report["broken"] = sum(1 for row in rows if not row["ok"])
+    guard = guardian_state(home)
+    report["guardian"] = guard
     report["ok"] = verdict in {plugin.CURRENT, "hub-unknown"} and not report.get("broken")
     if verdict == plugin.CURRENT:
         report["text"] = f"{plugin.NAME}是最新的（{installed}）。"
@@ -90,6 +169,8 @@ def status(home: Path, door: str = DOOR, verify: bool = True) -> dict:
         report["text"] = "本机门口没有回答中枢的插件版本：门口没开，或中枢还是旧版本。"
     else:
         report["text"] = plugin.notice(verdict, installed, latest).split("回答末尾", 1)[0] + f"运行 {plugin.UPDATE_COMMAND} 更新。"
+    if guard != "current":
+        report["text"] += f" 本机门口守护不是这一版（{guard}），运行 {plugin.UPDATE_COMMAND} 同步。"
     return report
 
 
@@ -226,7 +307,7 @@ def write_door_launcher(home: Path, python: str) -> Path | None:
     return path
 
 
-def _restart_door(home: Path, python: str) -> str:
+def _restart_door(home: Path, python: str, *, require_wheel: bool = False) -> str:
     """Put the new plugin behind 18780 without ever leaving this computer with no door.
 
     - A door new enough to hand over sees the new manifest and replaces itself. That copy is
@@ -241,15 +322,24 @@ def _restart_door(home: Path, python: str) -> str:
 
     from rogmem import plugin
 
-    if _door_plugin() == plugin.installed(home).get("version"):
+    expected = plugin.installed(home).get("version")
+
+    def current() -> bool:
+        loaded = _door_plugin(require_wheel=True) if require_wheel else _door_plugin()
+        return bool(expected and loaded == expected)
+
+    if current():
         return "current"
-    before = _door_pid()
-    if before:
+    # The isolated updater just used an existing listener. A PID lookup can miss
+    # the handover gap; never start a competing process or change its launcher.
+    if require_wheel or _door_pid():
+        deadline = time.monotonic() + 30
         for _ in range(150):
             time.sleep(0.2)
-            now = _door_pid()
-            if now and now != before and inst.probe_origin(DOOR, "").get("ok"):
+            if current() and inst.probe_origin(DOOR, "").get("ok"):
                 return "handed-over"
+            if time.monotonic() >= deadline:
+                break
         return "next-login"
     command = _door_command(home, python)
     flags = getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(subprocess, "CREATE_NO_WINDOW", 0)
@@ -257,6 +347,7 @@ def _restart_door(home: Path, python: str) -> str:
         subprocess.Popen(
             command,
             cwd=str(home),
+            env={**os.environ, "PYTHONPATH": ""},
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
@@ -267,19 +358,25 @@ def _restart_door(home: Path, python: str) -> str:
     except OSError:
         return "down"
     for _ in range(100):
-        if inst.probe_origin(DOOR, "").get("ok"):
+        if current() and inst.probe_origin(DOOR, "").get("ok"):
             return "started"
         time.sleep(0.2)
     return "down"
 
 
-def _door_plugin() -> str:
+def _door_plugin(*, require_wheel: bool = False) -> str:
     """The plugin id the running door loaded, from its own whoami. Empty when it cannot say."""
     try:
         data = json.loads(_get(DOOR + "/client/whoami", 3).decode("utf-8"))
     except Exception:
         return ""
-    return str(data.get("plugin") or "") if isinstance(data, dict) else ""
+    # Older handlers can read the newly installed stamp on their very first
+    # whoami, even though their desktop code is still the previous wheel.
+    if not isinstance(data, dict) or data.get("page_marker") is not True:
+        return ""
+    if require_wheel and data.get("from_wheel") is not True:
+        return ""
+    return str(data.get("plugin") or "")
 
 
 def _door_pid() -> int:
@@ -316,14 +413,83 @@ def _stop(pid: int) -> None:
         pass
 
 
-def update(home: Path, door: str = DOOR, restart_door: bool = True) -> dict:
+def _installed_root(home: Path, python: str) -> Path | None:
+    """Resolve as the login agent does, outside the checkout driving the upgrade."""
+    check = subprocess.run(
+        [python, "-c", "import site; from pathlib import Path; from rogmem import plugin; "
+         "from installer import rogmem_installer as inst; "
+         "root = Path(site.getusersitepackages()); "
+         "print(root if root.resolve() == Path(plugin.__file__).resolve().parents[1] "
+         "== Path(inst.__file__).resolve().parents[1] else '')"],
+        cwd=str(home), env={**os.environ, "PYTHONPATH": ""}, capture_output=True, text=True,
+    )
+    directory = check.stdout.strip()
+    return Path(directory) if check.returncode == 0 and directory else None
+
+
+def _reusable_hosts(home: Path, root: Path, archive, programs: list[str]) -> list[dict]:
+    """Read-only preflight. No host setup or discovery, not even in a dry run."""
+    from installer import rogmem_installer as inst
     from rogmem import plugin
 
-    before_id = str(plugin.installed(home).get("version") or "")
+    if not isinstance(programs, list) or not programs or any(p not in inst.SUPPORTED for p in programs):
+        raise ValueError("无法确认原有宿主清单")
+    # A user site can itself contain links. Check only this wheel's destinations.
+    base = root.resolve()
+    for name in archive.namelist():
+        target = base / name
+        if not target.is_relative_to(base) or target.resolve() != target:
+            raise ValueError("插件包的安装位置有别名")
+        plugin.check_update_target(target)
+    # Compare the payloads distributed by the two wheels, not user-customized
+    # rules or profile settings. A payload change requires a different upgrade.
+    assets = ["rogmem/host_rules.py", "rogmem/host_hook.py", "installer/door_guardian.py"]
+    if "Hermes" in programs:
+        assets.append("rogmem/hermes_memory.py")
+    if "DSH" in programs:
+        assets.extend("host/dsh/" + name for name in ("index.js", "package.json", "cordis.patch.yml"))
+    for name in assets:
+        if (root / name).read_text(encoding="utf-8") != archive.read(name).decode().replace("\r\n", "\n"):
+            raise ValueError("本版需要更换宿主文件或守护，不能仅替换客户端")
+    if (win_console.is_windows() or (home / ".rogmem/door_guardian.py").exists()) and guardian_state(home) != "current":
+        raise ValueError("本机守护文件不匹配，未切换计划任务")
+
+    body = (root / "rogmem/host_hook.py").read_text(encoding="utf-8").partition("\n")[2]
+    commands = []
+    for program in programs:
+        directory = home / ("." + program.lower()) / "hooks"
+        if program == "Hermes":
+            directory = inst.hermes_home(home) / "agent-hooks"
+        elif program == "DSH":
+            directory = home / ".rogmem/plugins/rogmem-dsh"
+        script = directory / "rogmem.py"
+        plugin.check_update_target(script)
+        shebang, _, actual = script.read_text(encoding="utf-8").partition("\n")
+        if actual != body or not shebang.startswith("#!") or not os.path.samefile(shebang[2:], inst._hook_interpreter()):
+            raise ValueError(f"{program} 的现有钩子不可复用")
+        if program != "DSH":
+            expected = inst.hook_command(script, program=program, home=home)
+            if inst._registered_hook_commands(home, program) != [expected]:
+                raise ValueError(f"{program} 的钩子登记无法确认")
+            commands.append((program, expected))
+    rows = [inst.verify_hook_command(program, command) for program, command in commands]
+    if not all(row["ok"] for row in rows):
+        raise ValueError("已有钩子探针未通过")
+    return rows
+
+
+def _refuse(reason: str, text: str) -> dict:
+    return {"ok": False, "command": "plugin.update", "refused": reason, "text": text}
+
+
+def update(home: Path, door: str = DOOR, restart_door: bool = True, *, plugin_only: bool = False) -> dict:
+    from installer import rogmem_installer as inst
+    from rogmem import plugin
+
+    local = plugin.installed(home)
+    before_id = str(local.get("version") or "")
     hub = hub_plugin(door)
     latest_id = _hub_id(hub)
-    latest = _hub_label(hub, latest_id) or latest_id
-    before = _hub_label(hub, before_id) or (plugin.OLD_LABEL if before_id else "")
     identity = _hub_identity(door)
     remembered = ""
     try:
@@ -333,15 +499,89 @@ def update(home: Path, door: str = DOOR, restart_door: bool = True) -> dict:
     if not identity or (remembered and identity != remembered):
         return {"ok": False, "command": "plugin.update", "refused": "door-not-this-hub",
                 "text": "本机门口没有回答这份中枢的身份，不从它取插件。先确认本机门口开着。"}
-    wheel, why = fetch_verified_wheel(door, hub)
-    if wheel is None:
-        return {"ok": False, "command": "plugin.update", "refused": why, "text": _FETCH_TEXT.get(why, why)}
-    from installer import rogmem_installer as inst
-
     python = inst._hook_interpreter()
-    ok, why = _install_wheel(wheel, python)
-    if not ok:
-        return {"ok": False, "command": "plugin.update", "refused": "pip-failed", "text": f"安装插件失败：{why}"}
+    if plugin_only:
+        if (not remembered or hub.get("hub") != remembered or not hub.get("id") or not hub.get("wheel_sha256")
+                or hub.get("plugin_only") is not True or (not plugin.FROM_WHEEL and plugin.version() != latest_id)):
+            return _refuse("unverified-target", "没有核实绑定中枢的插件包、版本或只更新插件能力，未安装。")
+        try:
+            same_python = os.path.samefile(python, str(local.get("python") or ""))
+        except OSError:
+            same_python = False
+        if not restart_door or not same_python or home.resolve() != Path.home().resolve() or not before_id:
+            return _refuse("wrong-installation", "需要从原宿主的 Python 和用户目录更新，并确认门口换代。")
+    try:
+        plugin.manifest_path(home).parent.mkdir(parents=True, exist_ok=True)
+        with plugin.update_lock(home) as held:
+            if not held:
+                return _refuse("busy", "已有插件更新在运行，或无法取得更新锁。")
+            wheel, why = fetch_verified_wheel(door, hub)
+            if wheel is None:
+                return _refuse(why, _FETCH_TEXT.get(why, why))
+            if plugin_only:
+                import io
+                import zipfile
+
+                root = _installed_root(home, python)
+                if not root or not root.resolve().is_relative_to(home.resolve()) or root.resolve().is_relative_to(
+                    (home / ".rogmem/skills").resolve()
+                ):
+                    return _refuse("wrong-installation", "无法确认宿主 Python 的用户安装位置，未安装。")
+                installed_stamp = root / "rogmem" / plugin.VERSION_FILE
+                disk_id = installed_stamp.read_text().strip()
+                if disk_id not in {before_id, latest_id}:
+                    return _refuse("wrong-installation", "宿主 Python 加载的插件包和本机清单不一致，未安装。")
+                for name in ("plugin.json", "plugin.json.tmp", "host-bundle.json", "hub", "entrances.json"):
+                    plugin.check_update_target(home / ".rogmem" / name)
+                programs = local.get("programs")
+                with zipfile.ZipFile(io.BytesIO(wheel)) as archive:
+                    stamp = "rogmem/" + plugin.VERSION_FILE
+                    if stamp not in archive.namelist() or archive.read(stamp).strip() != latest_id.encode():
+                        return _refuse("wrong-wheel", "插件包版本与中枢公布的不一致，未安装。")
+                    try:
+                        hooks = _reusable_hosts(home, root, archive, programs)
+                    except (KeyError, OSError, ValueError):
+                        return _refuse("cannot-reuse", "现有宿主插件、钩子或守护不能安全复用，未安装。不回退普通更新。")
+                # A crash between pip and handover must not turn the replacement
+                # listener's startup into a full sync. No skill data is touched.
+                held.truncate(0)
+                held.write(latest_id.encode())
+                held.flush()
+            if not plugin_only or disk_id != latest_id:
+                ok, why = _install_wheel(wheel, python)
+                if not ok:
+                    return _refuse("pip-failed", f"安装插件失败：{why}")
+            if plugin_only:
+                if _installed_root(home, python) != root or installed_stamp.read_text().strip() != latest_id:
+                    return _refuse("wrong-installation", "安装后宿主 Python 没有加载本版插件，未切换清单。")
+                plugin.record_installed(home, programs, python, wheel_id=latest_id)
+                latest = _hub_label(hub, latest_id) or latest_id
+                plugin.remember_label(home, latest)
+                active = _restart_door(home, python, require_wheel=True)
+                done = active in {"current", "handed-over"} and _hub_identity(door) == remembered
+                if done:
+                    held.truncate(0)
+                return {
+                    "ok": done, "command": "plugin.update", "from": _hub_label(hub, before_id) or plugin.OLD_LABEL,
+                    "to": latest, "latest": latest, "id": latest_id, "programs": programs,
+                    "hooks": [{"program": row["program"], "ok": row["ok"]} for row in hooks],
+                    "door": active, "guardian": "unchanged", "door_launcher": "", "human_actions": [],
+                    "text": (f"插件已更新到 {latest}，沿用已有宿主和自启，门口已确认。本次未接管或同步技能，日常同步不变。"
+                             if done else "未确认本版门口正在转发到原中枢，更新未完成。请停止并核查本机门口。"),
+                }
+            # Deploy the wheel's guardian before anything restarts the door.
+            guardian = install_guardian(home)
+            return _rewrite(home, python, hub, before_id, guardian, restart_door)
+    except OSError:
+        return _refuse("update-failed", "无法锁定或完成本机插件更新，请核对本机安装和目录权限。")
+
+
+def _rewrite(home: Path, python: str, hub: dict, before_id: str, guardian: str, restart_door: bool) -> dict:
+    from rogmem import plugin
+
+    latest_id = _hub_id(hub)
+    latest = _hub_label(hub, latest_id) or latest_id
+    before = _hub_label(hub, before_id) or (plugin.OLD_LABEL if before_id else "")
     # The rewrite runs in the freshly installed code, not in this process's old modules.
     rewrite = subprocess.run(
         [python, "-m", "rogmem", "hosts", "update", "--confirm"],
@@ -363,7 +603,7 @@ def update(home: Path, door: str = DOOR, restart_door: bool = True) -> dict:
     if after.startswith("P-"):
         plugin.remember_label(home, after)
     verify = written.get("verify") or {}
-    done = bool(written.get("ok")) and (not latest_id or after_id == latest_id) and not verify.get("broken")
+    done = rewrite.returncode == 0 and bool(written.get("ok")) and (not latest_id or after_id == latest_id) and not verify.get("broken")
     skills_note = ""
     if done:
         try:
@@ -380,10 +620,17 @@ def update(home: Path, door: str = DOOR, restart_door: bool = True) -> dict:
             flush_uses(home, timeout=3)
         except Exception:
             pass
+    guardian_note = {
+        "updated": "本机门口守护已同步并重载。",
+        "current": "本机门口守护已经是这一版。",
+        "restart-failed": "守护文件已更新，但计划任务没能重载，下次登录生效。",
+        "failed": "守护文件没能写入，请检查 ~/.rogmem 权限。",
+        "absent": "这份插件里没有守护文件。",
+    }.get(guardian, "")
     door_note = {
         "current": "本机门口已经是这一版。",
         "handed-over": "本机门口已换成新插件。",
-        "next-login": "本机门口还在用旧插件转发，下次登录自动换新，不影响使用。",
+        "next-login": "尚未确认本机门口已换新版或可用，请核查登录服务。",
         "started": "本机门口已启动。",
         "down": "本机门口没有起来：重新登录一次，或运行 python -m rogmem channel --session。",
     }.get(str(door_ok or ""), "")
@@ -397,6 +644,7 @@ def update(home: Path, door: str = DOOR, restart_door: bool = True) -> dict:
         "programs": written.get("programs") or [],
         "hooks": [{"program": row.get("program"), "ok": row.get("ok")} for row in verify.get("hooks") or []],
         "door": door_ok,
+        "guardian": guardian,
         "door_launcher": str(launcher) if launcher else "",
         "human_actions": verify.get("human_actions") or [],
         "text": (
@@ -405,8 +653,8 @@ def update(home: Path, door: str = DOOR, restart_door: bool = True) -> dict:
                 if before_id and before_id == after_id
                 else f"{plugin.NAME}已从 {before or '未知'} 更新到 {after}，"
             )
-            + f"本机 {len(written.get('programs') or [])} 个宿主的钩子都能跑。{door_note}{skills_note}"
+            + f"本机 {len(written.get('programs') or [])} 个宿主的钩子都能跑。{door_note}{guardian_note}{skills_note}"
             if done
-            else "更新没有完成：" + (written.get("text") or "钩子复核没过")
+            else "更新没有完成：" + (written.get("text") or "钩子复核没过") + door_note + guardian_note
         ),
     }

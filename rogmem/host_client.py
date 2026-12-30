@@ -28,6 +28,16 @@ _SEEDS = (
     "rogmem/admission.py",
     "rogmem/plugin.py",
     "installer/rogmem_installer.py",
+    # The Windows Task Scheduler guardian is installed on the computer too,
+    # so it must ship in the same wheel and move the plugin id when it changes.
+    # Leaving it out let #254 retire auto-hide in main while the deployed
+    # guardian kept hiding windows for weeks with no tray icon.
+    "installer/door_guardian.py",
+)
+_ASSET_PAYLOADS = (
+    "rogmem/assets/tray_icon.ico",
+    "rogmem/assets/tray_icon_18.png",
+    "rogmem/assets/tray_icon_36.png",
 )
 _VERSION_REL = "rogmem/PLUGIN_VERSION"
 
@@ -99,6 +109,8 @@ def client_files(root: Path | None = None) -> dict[str, bytes]:
         if rel == "installer/rogmem_installer.py":
             for payload in _checkout_payloads(raw.decode("utf-8")):
                 _add_payload(base, payload, files)
+    for payload in _ASSET_PAYLOADS:
+        _add_payload(base, payload, files)
     if "rogmem/__main__.py" not in files or "installer/rogmem_installer.py" not in files:
         raise FileNotFoundError("宿主客户端不完整，无法打包")
     return files

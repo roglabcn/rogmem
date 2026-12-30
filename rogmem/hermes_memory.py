@@ -493,13 +493,14 @@ class RogmemMemoryProvider(MemoryProvider):
         return [
             {
                 "name": "core",
-                "description": "装入历史包。本会话已经装过就不要再调，除非 before 是上次的续读位置。",
+                "description": "装入历史包。本会话已经装过就不要再调，除非 before 是上次的续读位置。最近摘录按会话归组。exclude_session 填当前会话标识时，最近摘录不含该会话。",
                 "parameters": {
                     "type": "object",
                     "properties": {
                         "project": {"type": "string"},
                         "before": {"type": "string"},
                         "budget": {"type": "integer"},
+                        "exclude_session": {"type": "string"},
                     },
                 },
             },
@@ -596,6 +597,9 @@ class RogmemMemoryProvider(MemoryProvider):
                 arguments["before"] = before
             if args.get("budget"):
                 arguments["budget"] = int(args["budget"])
+            exclude_session = str(args.get("exclude_session") or "").strip()
+            if exclude_session:
+                arguments["exclude_session"] = exclude_session
             return _tool_text(self._call_tool("core", arguments))
         return json.dumps({"ok": False, "error": "unknown_tool"}, ensure_ascii=False)
 
