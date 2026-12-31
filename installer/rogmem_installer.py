@@ -20,12 +20,17 @@ import urllib.error
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from socketserver import TCPServer
 from urllib.request import Request
 
-from rogmem import win_console
+from rogmem import plugin, win_console
 from rogmem.hermes_memory import stable_seq, work_repository
 
 FIXED_FORWARD_PORT = 18780
+CLOUD_RELAY_BASE = "https://mcp.roglab.cn"
+CLOUD_RELAY_URL = "https://mcp.roglab.cn/mcp"
+LOCAL_RELAY_BASE = f"http://127.0.0.1:{FIXED_FORWARD_PORT}"
+LOCAL_RELAY_URL = f"{LOCAL_RELAY_BASE}/mcp"
 # A relay can accept the socket and still take a moment to answer. Discovery has to outlast that.
 _ENTRANCE_TIMEOUT = 2
 
@@ -806,12 +811,95 @@ def _endpoint(home: Path, program: str) -> tuple[str, str]:
     return url, token
 
 
+def _normalize_mcp_url(base_or_url: str) -> str:
+    text = (base_or_url or "").strip().rstrip("/")
+    if not text:
+        return ""
+    return text if text.endswith("/mcp") else f"{text}/mcp"
+
+
+def _is_local_door_url(url: str) -> bool:
+    normalized = _normalize_mcp_url(url).lower()
+    return normalized in {
+        f"http://127.0.0.1:{FIXED_FORWARD_PORT}/mcp",
+        f"http://localhost:{FIXED_FORWARD_PORT}/mcp",
+    }
+
+
+def _resolve_relay_urls(base_url: str, fallback_url: str = "") -> tuple[str, str]:
+    """Default plugin-capable hosts to cloud relay while keeping local relay as fallback."""
+    cleaned = _normalize_mcp_url(base_url)
+    fb = _normalize_mcp_url(fallback_url) if fallback_url else ""
+    if not cleaned or _is_local_door_url(cleaned):
+        return CLOUD_RELAY_URL, fb or LOCAL_RELAY_URL
+    if cleaned.lower() == CLOUD_RELAY_URL:
+        return CLOUD_RELAY_URL, fb or LOCAL_RELAY_URL
+    return cleaned, fb or LOCAL_RELAY_URL
+
+
+def _relay_state_file(home: Path) -> Path:
+    return home / ".rogmem" / "relay.json"
+
+
+def _write_relay_state(home: Path, primary_url: str = CLOUD_RELAY_URL, fallback_url: str = LOCAL_RELAY_URL) -> None:
+    path = _relay_state_file(home)
+    payload = {
+        "default_channel": "cloud" if primary_url.rstrip("/").lower() == CLOUD_RELAY_URL else "custom",
+        "cloud_relay": CLOUD_RELAY_URL,
+        "local_relay": fallback_url or LOCAL_RELAY_URL,
+        "primary_url": primary_url,
+    }
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+
+def _endpoint_fallback(home: Path, program: str) -> str:
+    path = _host_config(home, program)
+    if path is not None and path.exists():
+        text = path.read_text(encoding="utf-8", errors="replace")
+        if program in {"Cursor", "Trae", "WorkBuddy", "CodeBuddy"}:
+            try:
+                loaded = json.loads(text or "{}")
+            except json.JSONDecodeError:
+                loaded = {}
+            server = loaded.get("mcpServers", {}).get("rogmem", {}) if isinstance(loaded, dict) else {}
+            if isinstance(server, dict) and server.get("fallback_url"):
+                return str(server["fallback_url"]).strip()
+        elif program == "DSH":
+            try:
+                loaded = json.loads(text or "{}")
+            except json.JSONDecodeError:
+                loaded = {}
+            if isinstance(loaded, dict) and loaded.get("fallback_url"):
+                return str(loaded["fallback_url"]).strip()
+        else:
+            for line in text.splitlines():
+                stripped = line.strip()
+                if stripped.startswith("fallback_url:"):
+                    return stripped.split(":", 1)[1].strip().strip('"\'')
+                if stripped.startswith("# fallback_url") and "=" in stripped:
+                    return stripped.split("=", 1)[1].strip().strip('"\'')
+                if stripped.startswith("fallback_url") and "=" in stripped:
+                    return stripped.split("=", 1)[1].strip().strip('"\'')
+    state = _relay_state_file(home)
+    if state.is_file():
+        try:
+            loaded = json.loads(state.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict) and loaded.get("local_relay"):
+                return str(loaded["local_relay"]).strip()
+        except (OSError, ValueError):
+            pass
+    return ""
+
+
 def _channel_open(mcp_url: str) -> bool:
     from urllib.parse import urlsplit
 
     parts = urlsplit(mcp_url)
     if parts.scheme not in {"http", "https"} or not parts.netloc:
         return False
+    if mcp_url.rstrip("/").lower() == CLOUD_RELAY_URL:
+        return True
     return bool(probe_origin(f"{parts.scheme}://{parts.netloc}", timeout=_ENTRANCE_TIMEOUT).get("ok"))
 
 
@@ -821,18 +909,10 @@ def _remember_probe(home: Path, program: str, health: str, detail: str) -> None:
     path.write_text(json.dumps({"health": health, "detail": detail}, ensure_ascii=False), encoding="utf-8")
 
 
-def verify_host(home: Path, program: str, allow_real: bool = False) -> dict:
-    """Call the configured hub once. Written config alone is not a successful connection."""
-    if _real_user_home(Path(home)) and not allow_real:
-        return {"ok": False, "refused": "real-home", "health": "", "detail": ""}
-    if program not in plan(home) or not _points_at_hub(_host_config(home, program)):
-        return {"ok": False, "refused": "unconfirmed", "health": "", "detail": ""}
-    url, token = _endpoint(home, program)
-    if not url or not token.startswith("rm_"):
-        return {"ok": False, "refused": "unclaimed", "health": "通道未开", "detail": "尚未领到密钥。"}
+def _probe_mcp_initialize(url: str, token: str, device_id: str) -> tuple[bool, str, str, bool]:
+    """Return (ok, health, detail, auth_rejected) for one MCP endpoint."""
     if not _channel_open(url):
-        _remember_probe(home, program, "通道未开", "通道未开。")
-        return {"ok": False, "refused": "", "health": "通道未开", "detail": "通道未开。"}
+        return False, "通道未开", "通道未开。", False
     body = json.dumps(
         {
             "jsonrpc": "2.0",
@@ -848,7 +928,7 @@ def verify_host(home: Path, program: str, allow_real: bool = False) -> dict:
             "Authorization": f"Bearer {token}",
             "Content-Type": "application/json",
             "Accept": "application/json, text/event-stream",
-            "X-Rogmem-Device": _device_id(home),
+            "X-Rogmem-Device": device_id,
         },
         method="POST",
     )
@@ -857,31 +937,50 @@ def verify_host(home: Path, program: str, allow_real: bool = False) -> dict:
             raw = resp.read().decode(errors="replace")
             status = getattr(resp, "status", None) or resp.getcode()
     except urllib.error.HTTPError as exc:
-        health, detail = ("异常", "密钥被拒绝。") if exc.code in {401, 403} else ("异常", f"调用失败：{exc.code}")
-        _remember_probe(home, program, health, detail)
-        return {"ok": False, "refused": "", "health": health, "detail": detail}
+        if exc.code in {401, 403}:
+            return False, "异常", "密钥被拒绝。", True
+        return False, "异常", f"调用失败：{exc.code}", False
     except Exception:
-        _remember_probe(home, program, "通道未开", "通道未开。")
-        return {"ok": False, "refused": "", "health": "通道未开", "detail": "通道未开。"}
+        return False, "通道未开", "通道未开。", False
     if status == 200 and "result" in raw:
-        _remember_probe(home, program, "正常", "最近一次调用成功。")
-        return {"ok": True, "refused": "", "health": "正常", "detail": "最近一次调用成功。"}
-    _remember_probe(home, program, "异常", "调用没有成功。")
-    return {"ok": False, "refused": "", "health": "异常", "detail": "调用没有成功。"}
+        return True, "正常", "最近一次调用成功。", False
+    return False, "异常", "调用没有成功。", False
 
 
-def connect_hosts(home: Path, base_url: str, programs: list[str] | None = None, confirm: bool = False, allow_real: bool = False) -> dict:
+def verify_host(home: Path, program: str, allow_real: bool = False) -> dict:
+    """Call the configured hub once. Falls back to preserved local relay on transport failure without changing default."""
+    if _real_user_home(Path(home)) and not allow_real:
+        return {"ok": False, "refused": "real-home", "health": "", "detail": ""}
+    if program not in plan(home) or not _points_at_hub(_host_config(home, program)):
+        return {"ok": False, "refused": "unconfirmed", "health": "", "detail": ""}
+    url, token = _endpoint(home, program)
+    if not url or not token.startswith("rm_"):
+        return {"ok": False, "refused": "unclaimed", "health": "通道未开", "detail": "尚未领到密钥。"}
+    device_id = _device_id(home)
+    ok, health, detail, auth_rejected = _probe_mcp_initialize(url, token, device_id)
+    if not ok and not auth_rejected:
+        fallback = _endpoint_fallback(home, program)
+        if fallback and fallback != url:
+            fb_ok, fb_health, fb_detail, _fb_auth = _probe_mcp_initialize(fallback, token, device_id)
+            if fb_ok:
+                ok, health, detail = True, fb_health, fb_detail
+    _remember_probe(home, program, health, detail)
+    return {"ok": ok, "refused": "", "health": health, "detail": detail}
+
+
+def connect_hosts(home: Path, base_url: str = CLOUD_RELAY_BASE, programs: list[str] | None = None, confirm: bool = False, allow_real: bool = False) -> dict:
     """Point selected hosts at rogmem only after confirm. A real user home is not written unless allow_real."""
     if _real_user_home(Path(home)) and not allow_real:
         return {"ok": False, "refused": "real-home", "written": [], "text": "真实用户主目录不会写入。"}
-    url = base_url.rstrip("/") + "/mcp"
+    url, fallback = _resolve_relay_urls(base_url)
     selected = chosen_hosts(home, programs)
     files = []
     for program in selected:
         path = _host_config(home, program)
         if path is None:
             continue
-        files.append(f"{program}：{path} 将指向 {url}")
+        suffix = f"（保留本地中继兜底：{fallback}）" if fallback and fallback != url else ""
+        files.append(f"{program}：{path} 将指向 {url}{suffix}")
     text = "确认之前不会写入。"
     if files:
         text += "\n" + "\n".join(files)
@@ -1270,10 +1369,12 @@ def _held_dsh_token(path: Path) -> str:
     return ""
 
 
-def _merge_dsh_mcp(home: Path, url: str, token: str, device_id: str) -> None:
+def _merge_dsh_mcp(home: Path, url: str, token: str, device_id: str, fallback_url: str = "") -> None:
     path = home / ".rogmem" / "hosts" / "DSH.json"
     token = _carry_token(token, _held_dsh_token(path))
     record = {"server": "rogmem", "url": url, "token": token, "device": device_id}
+    if fallback_url and fallback_url != url:
+        record["fallback_url"] = fallback_url
     if token:
         record["Authorization"] = f"Bearer {token}"
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -1287,8 +1388,10 @@ def _merge_dsh_mcp(home: Path, url: str, token: str, device_id: str) -> None:
         "        serverName: rogmem",
         "        transport: streamable-http",
         f'        url: "{url}"',
-        "        failOnStartupError: false",
     ]
+    if fallback_url and fallback_url != url:
+        lines.append(f'        # fallback_url: "{fallback_url}"')
+    lines.append("        failOnStartupError: false")
     if token or device_id:
         lines.append("        headers:")
         if token:
@@ -1403,7 +1506,7 @@ def _registered_hook_commands(home: Path, program: str) -> list[str]:
     if program == "Hermes":
         path = hermes_home(home) / "config.yaml"
         try:
-            text = path.read_text(encoding="utf-8")
+            text = path.read_text(encoding="utf-8-sig")
         except OSError:
             return []
         for raw in _registered_hook_commands_from_yaml(text):
@@ -1413,7 +1516,7 @@ def _registered_hook_commands(home: Path, program: str) -> list[str]:
     if path is None:
         return []
     try:
-        data = json.loads(path.read_text(encoding="utf-8") or "{}")
+        data = json.loads(path.read_text(encoding="utf-8-sig") or "{}")
     except (OSError, json.JSONDecodeError):
         return []
     hooks = data.get("hooks") if isinstance(data, dict) else None
@@ -1573,23 +1676,67 @@ def workbuddy_mcp_trusted(home: Path) -> bool | None:
     return any(str(key).startswith(digest + "::") and "rogmem" in str(key) for key in approvals)
 
 
-def refresh_host_bundle(home: Path, programs: list[str] | None = None, allow_real: bool = False) -> dict:
-    """Rewrite the host-side plugin (global rules + hook) for installed hosts.
+def _migrate_host_relay(home: Path, program: str) -> bool:
+    """Migrate an already-enrolled host from local relay default to cloud relay while preserving key & fallback."""
+    url, token = _endpoint(home, program)
+    if not url:
+        return False
+    is_local = _is_local_door_url(url)
+    is_cloud = url.rstrip("/").lower() == CLOUD_RELAY_URL
+    if not is_local and not is_cloud:
+        return False
+    fallback = _endpoint_fallback(home, program)
+    if is_cloud and fallback == LOCAL_RELAY_URL:
+        if program == "Codex":
+            cfg = _host_config(home, program)
+            if cfg is not None and cfg.is_file() and "X-Rogmem-Device" in cfg.read_text(encoding="utf-8", errors="replace"):
+                return False
+        else:
+            return False
+    device_id = _device_id(home)
+    supplied = _usable_token(token)
+    if program == "Cursor":
+        _merge_mcp_json(home / ".cursor" / "mcp.json", CLOUD_RELAY_URL, supplied, device_id, LOCAL_RELAY_URL)
+    elif program == "Trae":
+        _merge_mcp_json(trae_mcp_path(home), CLOUD_RELAY_URL, supplied, device_id, LOCAL_RELAY_URL)
+    elif program == "WorkBuddy":
+        _merge_mcp_json(home / ".workbuddy" / "mcp.json", CLOUD_RELAY_URL, supplied, device_id, LOCAL_RELAY_URL)
+    elif program == "CodeBuddy":
+        _merge_mcp_json(home / ".codebuddy" / "mcp.json", CLOUD_RELAY_URL, supplied, device_id, LOCAL_RELAY_URL)
+    elif program == "DSH":
+        _merge_dsh_mcp(home, CLOUD_RELAY_URL, supplied, device_id, LOCAL_RELAY_URL)
+    elif program == "Codex":
+        _merge_toml_mcp(home / ".codex" / "config.toml", CLOUD_RELAY_URL, supplied, device_id, LOCAL_RELAY_URL)
+    elif program == "Hermes":
+        _merge_yaml_mcp(hermes_home(home) / "config.yaml", CLOUD_RELAY_URL, supplied, device_id, LOCAL_RELAY_URL)
+    else:
+        return False
+    return True
 
-    This is the update path behind 宿主管理's 「更新宿主插件」. It only touches the two
-    host-side artifacts and a local version marker: no key is minted, no existing config
-    changes, no memory data moves. An empty selection is every detected supported host.
+
+def refresh_host_bundle(home: Path, programs: list[str] | None = None, allow_real: bool = False) -> dict:
+    """Rewrite the host-side plugin (global rules + hook) and migrate default relay to cloud for installed hosts.
+
+    This is the update path behind 宿主管理's 「更新宿主插件」 and plugin update.
+    Existing keys, host identities, and memory data stay untouched; local relay is
+    preserved as fallback rather than default.
     """
     if _real_user_home(Path(home)) and not allow_real:
-        return {"ok": False, "refused": "real-home", "rev": 0, "programs": [], "rules": [], "hooks": []}
+        return {"ok": False, "refused": "real-home", "rev": 0, "programs": [], "rules": [], "hooks": [], "migrated": []}
     from rogmem import plugin
 
     selected = chosen_hosts(home, programs)
+    migrated = [program for program in selected if _migrate_host_relay(home, program)]
+    if migrated or any(_points_at_hub(_host_config(home, program)) for program in selected):
+        try:
+            _write_relay_state(Path(home), CLOUD_RELAY_URL, LOCAL_RELAY_URL)
+        except OSError:
+            pass
     rules = install_global_rules(home, allow_real=True, programs=programs)
     hooks = install_host_hooks(home, programs=programs, allow_real=True)
     if "Hermes" in selected and _hermes_memory_installed(home):
         # The memory provider is part of the plugin: an update refreshes it in place.
-        _install_hermes_memory(home)
+        _install_hermes_memory(home, migrate_relay=True)
     try:
         plugin.record_installed(Path(home), selected, _hook_interpreter())
     except OSError:
@@ -1608,6 +1755,7 @@ def refresh_host_bundle(home: Path, programs: list[str] | None = None, allow_rea
         "programs": selected,
         "rules": rules,
         "hooks": hooks,
+        "migrated": migrated,
     }
 
 
@@ -2152,7 +2300,7 @@ def _door_credentials(home: Path | None) -> tuple[str, str]:
     return "", ""
 
 
-def _core_parts(body: bytes | None, headers: dict[str, str]) -> tuple[str, str, int, str]:
+def _core_parts(body: bytes | None, headers: dict[str, str]) -> tuple[str, str, int, str, str]:
     """Device plus the arguments that change an opening packet. The plugin header does not."""
     device = ""
     for key, value in headers.items():
@@ -2170,12 +2318,13 @@ def _core_parts(body: bytes | None, headers: dict[str, str]) -> tuple[str, str, 
         project = str(args.get("project") or "")
         before = str(args.get("before") or "")
     except (ValueError, UnicodeDecodeError, AttributeError, TypeError):
-        return device, "", 0, ""
+        return device, "", 0, "", ""
     try:
         budget = int(args.get("budget") or 0)
     except (TypeError, ValueError):
         budget = 0
-    return device, project, budget, before
+    exclude_session = str(args.get("exclude_session") or "")
+    return device, project, budget, before, exclude_session
 
 
 def _rpc_id(body: bytes | None):
@@ -2334,6 +2483,21 @@ class _ResponseStarted(OSError):
     """Bytes already reached the client. No hop may append to a committed stream."""
 
 
+class _LoopbackServer(ThreadingHTTPServer):
+    """A numeric loopback bind must not wait for reverse DNS before listen()."""
+
+    def server_bind(self) -> None:
+        if win_console.is_windows():
+            import socket
+
+            # Winsock REUSEADDR can create two live listeners. The door that
+            # wins this bind must be the sole owner, even across wheel versions.
+            self.allow_reuse_address = self.allow_reuse_port = False
+            self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        TCPServer.server_bind(self)
+        self.server_name, self.server_port = self.server_address[:2]
+
+
 class _Proxy(BaseHTTPRequestHandler):
     target = 0
     home: Path | None = None
@@ -2357,24 +2521,60 @@ class _Proxy(BaseHTTPRequestHandler):
 
     def do_OPTIONS(self):  # noqa: N802
         path = self.path.split("?", 1)[0]
-        if path not in {"/client/whoami", "/client/hosts"}:
+        if path not in {"/client/whoami", "/client/hosts", "/client/hide-page", "/client/show-page"}:
             self.send_response(404)
             self.end_headers()
             return
         self.send_response(204)
         self.send_header("Access-Control-Allow-Origin", "*")
         self.send_header("Access-Control-Allow-Private-Network", "true")
-        self.send_header("Access-Control-Allow-Methods", "GET, OPTIONS")
+        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
         self.send_header("Access-Control-Allow-Headers", "*")
         self.send_header("Content-Length", "0")
         self.end_headers()
 
+    def _channel_window(self, path: str) -> None:
+        length = int(self.headers.get("Content-Length", "0") or "0")
+        if length > 0:
+            self.rfile.read(length)
+        if self.command != "POST":
+            self.send_response(405)
+            self.send_header("Allow", "POST")
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.send_header("Access-Control-Allow-Private-Network", "true")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        from urllib.parse import parse_qs, urlsplit
+
+        from rogmem import channel_conceal
+
+        try:
+            if path == "/client/hide-page":
+                port = int(self.server.server_address[1])
+                title = (parse_qs(urlsplit(self.path).query).get("title") or [""])[0]
+                # The desktop shortcut has no browser Origin or title. A stale
+                # page must never be interpreted as that shortcut.
+                if (title or self.headers.get("Origin")) and not channel_conceal.page_marker(title):
+                    self._send_json({"ok": False, "hidden": 0, "tray": False, "detail": "请刷新页面后重试。"})
+                    return
+                payload = channel_conceal.hide_page(f"http://127.0.0.1:{port}/client/show-page", title)
+            else:
+                payload = channel_conceal.show_page()
+        except Exception:
+            # Say what happened instead of letting the button fall back to a
+            # generic "没有藏起来": the window is untouched in this branch.
+            payload = {"ok": False, "hidden": 0, "tray": False, "detail": "本机隐藏服务异常，窗口未改动"}
+        self._send_json(payload)
+
     def _forward(self):
         path = self.path.split("?", 1)[0]
+        if path in {"/client/hide-page", "/client/show-page"}:
+            self._channel_window(path)
+            return
         if path == "/client/whoami":
-            from rogmem import plugin
-
-            self._send_json({**viewer_identity(self.home), "plugin": plugin.version()})
+            self._send_json({**viewer_identity(self.home), "plugin": self.loaded_plugin,
+                             "page_marker": True, "from_wheel": plugin.FROM_WHEEL})
             return
         if path == "/client/hosts":
             self._send_json(cached_local_host_scan(self.home))
@@ -2493,6 +2693,41 @@ class _Proxy(BaseHTTPRequestHandler):
                 _binding_snapshot = (now, found)
         return found
 
+    def _forget_binding(self, origin: str = "") -> None:
+        """Drop a remembered local binding. A dead listener must not hide the next scan."""
+        global _binding_snapshot
+        wanted = (origin or "").strip().rstrip("/")
+        with _binding_lock:
+            cached = _binding_snapshot
+            if not cached:
+                return
+            held = str(cached[1] or "").strip().rstrip("/")
+            if not wanted or held == wanted:
+                _binding_snapshot = None
+
+    def _follow_binding(self, body: bytes | None, headers: dict[str, str], *, buffered: bool):
+        """Try a local same-hub listener. A stale cache is dropped and scanned once more."""
+        found = self._another_binding()
+        if not found:
+            return None
+        attempts = [found]
+        for origin in attempts:
+            try:
+                if buffered:
+                    return self._buffered_hop(origin, 0, True, body, headers)
+                self._copy_hop(origin, 0, True, body, headers)
+                return True
+            except (_ResponseStarted, _Delivered):
+                raise
+            except Exception:
+                self._forget_binding(origin)
+                again = self._another_binding()
+                if again and again.rstrip("/") != origin.rstrip("/") and again not in attempts:
+                    attempts.append(again)
+                    continue
+                raise
+        return None
+
     def _copy_hop(self, origin: str, target: int, cached: bool, body: bytes | None, headers: dict[str, str]) -> None:
         """Stream one hop. A shortcut that accepts and stays silent is not a live door."""
         upstream, host_header = self._dial(origin, target)
@@ -2559,8 +2794,8 @@ class _Proxy(BaseHTTPRequestHandler):
         return str(params.get("name") or "").strip() if isinstance(params, dict) else ""
 
     def _core_key(self, body: bytes | None, headers: dict[str, str]) -> str:
-        device, project, budget, before = _core_parts(body, headers)
-        return "\n".join((device, "core", project, str(budget), before))
+        device, project, budget, before, exclude_session = _core_parts(body, headers)
+        return "\n".join((device, "core", project, str(budget), before, exclude_session))
 
     def _write_bytes(self, raw: bytes) -> None:
         try:
@@ -2619,12 +2854,13 @@ class _Proxy(BaseHTTPRequestHandler):
                 return self._buffered_hop(origin, target, cached, body, headers)
             except Exception as exc:  # noqa: BLE001
                 last = exc
-        found = self._another_binding()
-        if found:
-            try:
-                return self._buffered_hop(found, 0, True, body, headers)
-            except Exception as exc:  # noqa: BLE001
-                last = exc
+        try:
+            raw = self._follow_binding(body, headers, buffered=True)
+        except Exception as exc:  # noqa: BLE001
+            last = exc
+            raw = None
+        if isinstance(raw, (bytes, bytearray)):
+            return bytes(raw)
         raise last or OSError("没有找到这份中枢")
 
     def _finish_fetch(self, key: str, event: threading.Event, body: bytes | None, headers: dict[str, str]) -> bytes:
@@ -2666,7 +2902,7 @@ class _Proxy(BaseHTTPRequestHandler):
         off to the side. Only the first time this door has nothing does the
         caller wait, and every concurrent caller shares that one fetch.
         """
-        _device, project, _budget, before = _core_parts(body, headers)
+        _device, project, _budget, before, _exclude = _core_parts(body, headers)
         _note_opening_project(project)
         key = self._core_key(body, headers)
         request_id = _rpc_id(body)
@@ -2715,18 +2951,18 @@ class _Proxy(BaseHTTPRequestHandler):
                 return
             except Exception as exc:  # noqa: BLE001
                 last = exc
-        found = self._another_binding()
-        if found:
-            try:
-                self._copy_hop(found, 0, True, body, headers)
-                return
-            except _ResponseStarted:
-                return
-            except _Delivered as exc:
-                self._fail(504, exc)
-                return
-            except Exception as exc:  # noqa: BLE001
-                last = exc
+        try:
+            followed = self._follow_binding(body, headers, buffered=False)
+        except _ResponseStarted:
+            return
+        except _Delivered as exc:
+            self._fail(504, exc)
+            return
+        except Exception as exc:  # noqa: BLE001
+            last = exc
+            followed = None
+        if followed:
+            return
         self._fail(502, last or OSError("没有找到这份中枢"))
 
     def do_GET(self):  # noqa: N802
@@ -2766,6 +3002,7 @@ def forward(listen: int, target: int, home: Path | None = None, hub: str = "") -
         "BoundProxy",
         (_Proxy,),
         {
+            "loaded_plugin": plugin.version(),
             "target": target,
             "origin": "",
             "hub": (hub or "").strip(),
@@ -2775,9 +3012,20 @@ def forward(listen: int, target: int, home: Path | None = None, hub: str = "") -
             "cached_origin": "",
         },
     )
-    server = ThreadingHTTPServer(("127.0.0.1", listen), handler)
+    server = _LoopbackServer(("127.0.0.1", listen), handler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     threading.Thread(target=_warm_core_loop, args=(home, listen), daemon=True, name="rogmem-core-warm").start()
+    # The door is the single owner of visibility. On every start, align the
+    # in-memory service with the durable state: if a window is still hidden,
+    # the tray recovery channel must come back with this process.
+    try:
+        from rogmem import channel_conceal
+
+        channel_conceal.reconcile(
+            channel_conceal.shared_service(f"http://127.0.0.1:{listen}/client/show-page")
+        )
+    except Exception:
+        pass
     return server
 
 
@@ -3026,6 +3274,7 @@ def forward_origin(listen: int, origin: str, home: Path | None = None, hub: str 
         "BoundProxy",
         (_Proxy,),
         {
+            "loaded_plugin": plugin.version(),
             "target": 0,
             "origin": origin.strip().rstrip("/"),
             "hub": (hub or "").strip(),
@@ -3035,9 +3284,20 @@ def forward_origin(listen: int, origin: str, home: Path | None = None, hub: str 
             "cached_origin": "",
         },
     )
-    server = ThreadingHTTPServer(("127.0.0.1", listen), handler)
+    server = _LoopbackServer(("127.0.0.1", listen), handler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     threading.Thread(target=_warm_core_loop, args=(home, listen), daemon=True, name="rogmem-core-warm").start()
+    # The door is the single owner of visibility. On every start, align the
+    # in-memory service with the durable state: if a window is still hidden,
+    # the tray recovery channel must come back with this process.
+    try:
+        from rogmem import channel_conceal
+
+        channel_conceal.reconcile(
+            channel_conceal.shared_service(f"http://127.0.0.1:{listen}/client/show-page")
+        )
+    except Exception:
+        pass
     return server
 
 
@@ -3650,7 +3910,7 @@ def history_preview(home: Path, allow_real: bool = False) -> dict:
     }
 
 
-def _merge_mcp_json(path: Path, url: str, token: str = "", device_id: str = "") -> None:
+def _merge_mcp_json(path: Path, url: str, token: str = "", device_id: str = "", fallback_url: str = "") -> None:
     data: dict = {}
     if path.exists():
         loaded = json.loads(path.read_text(encoding="utf-8") or "{}")
@@ -3663,13 +3923,16 @@ def _merge_mcp_json(path: Path, url: str, token: str = "", device_id: str = "") 
     if not isinstance(current, dict):
         current = {}
     current["url"] = url
+    if fallback_url and fallback_url != url:
+        current["fallback_url"] = fallback_url
+    headers = current.get("headers")
+    if not isinstance(headers, dict):
+        headers = {}
     if token:
-        headers = current.get("headers")
-        if not isinstance(headers, dict):
-            headers = {}
         headers["Authorization"] = f"Bearer {token}"
-        if device_id:
-            headers["X-Rogmem-Device"] = device_id
+    if (token or headers.get("Authorization")) and device_id and not headers.get("X-Rogmem-Device"):
+        headers["X-Rogmem-Device"] = device_id
+    if headers:
         current["headers"] = headers
     servers["rogmem"] = current
     data["mcpServers"] = servers
@@ -3682,16 +3945,25 @@ def _toml_token(line: str) -> str:
     return _usable_token(value.strip().strip("\"'"))
 
 
-def _merge_toml_mcp(path: Path, url: str, token: str = "") -> None:
+def _toml_extra_lines(url: str, token: str, device_id: str, fallback_url: str) -> list[str]:
+    extra = [f'url = "{url}"']
+    if fallback_url and fallback_url != url:
+        extra.append(f'# fallback_url = "{fallback_url}"')
+    if token:
+        extra.append(f'bearer_token = "{token}"')
+    if device_id:
+        extra.append(f'http_headers = {{ "X-Rogmem-Device" = "{device_id}" }}')
+    return extra
+
+
+def _merge_toml_mcp(path: Path, url: str, token: str = "", device_id: str = "", fallback_url: str = "") -> None:
     text = path.read_text(encoding="utf-8") if path.exists() else ""
     header = "[mcp_servers.rogmem]"
     supplied = token
     held = ""
     if header not in text:
         token = _carry_token(supplied, held)
-        extra = [f'url = "{url}"']
-        if token:
-            extra.append(f'bearer_token = "{token}"')
+        extra = _toml_extra_lines(url, token, device_id, fallback_url)
         block = header + "\n" + "\n".join(extra) + "\n"
         if text and not text.endswith("\n"):
             text += "\n"
@@ -3713,15 +3985,18 @@ def _merge_toml_mcp(path: Path, url: str, token: str = "") -> None:
             stripped = lines[index].strip()
             if stripped.startswith("bearer_token "):
                 held = held or _toml_token(stripped)
-            if stripped.startswith("url ") or stripped.startswith("bearer_token "):
+            if (
+                stripped.startswith("url ")
+                or stripped.startswith("bearer_token ")
+                or stripped.startswith("http_headers ")
+                or stripped.startswith("# fallback_url")
+            ):
                 index += 1
                 continue
             out.append(lines[index])
             index += 1
         token = _carry_token(supplied, held)
-        extra = [f'url = "{url}"']
-        if token:
-            extra.append(f'bearer_token = "{token}"')
+        extra = _toml_extra_lines(url, token, device_id, fallback_url)
         for offset, line in enumerate(extra):
             out.insert(extra_at + offset, line)
     path.write_text("\n".join(out) + "\n", encoding="utf-8")
@@ -3735,8 +4010,10 @@ def _yaml_token(lines: list[str]) -> str:
     return ""
 
 
-def _yaml_entry(url: str, token: str, device_id: str) -> list[str]:
+def _yaml_entry(url: str, token: str, device_id: str, fallback_url: str = "") -> list[str]:
     entry = ["  rogmem:", f"    url: {url}"]
+    if fallback_url and fallback_url != url:
+        entry.append(f"    fallback_url: {fallback_url}")
     if token:
         entry.append(f"    bearer_token: {token}")
         entry.append("    headers:")
@@ -3746,14 +4023,14 @@ def _yaml_entry(url: str, token: str, device_id: str) -> list[str]:
     return entry
 
 
-def _merge_yaml_mcp(path: Path, url: str, token: str = "", device_id: str = "") -> None:
+def _merge_yaml_mcp(path: Path, url: str, token: str = "", device_id: str = "", fallback_url: str = "") -> None:
     text = path.read_text(encoding="utf-8") if path.exists() else ""
     lines = [line if line.strip() != "mcp_servers: {}" else "mcp_servers:" for line in text.splitlines()]
     start = next((i for i, line in enumerate(lines) if line.strip() == "mcp_servers:"), None)
     held = ""
     if start is None:
         token = _carry_token(token, held)
-        entry = _yaml_entry(url, token, device_id)
+        entry = _yaml_entry(url, token, device_id, fallback_url)
         if text and not text.endswith("\n"):
             text += "\n"
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -3776,7 +4053,7 @@ def _merge_yaml_mcp(path: Path, url: str, token: str = "", device_id: str = "") 
             continue
         kept.append(body[index])
         index += 1
-    entry = _yaml_entry(url, _carry_token(token, held), device_id)
+    entry = _yaml_entry(url, _carry_token(token, held), device_id, fallback_url)
     lines = lines[: start + 1] + kept + entry + lines[end:]
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
@@ -3903,7 +4180,15 @@ def _set_memory_provider(path: Path, name: str) -> None:
     path.write_text("\n".join(lines) + ("\n" if lines else ""), encoding="utf-8")
 
 
-def _install_hermes_memory(home: Path, url: str = "", token: str = "", device_id: str = "") -> None:
+def _install_hermes_memory(
+    home: Path,
+    url: str = "",
+    token: str = "",
+    device_id: str = "",
+    fallback_url: str = "",
+    *,
+    migrate_relay: bool = False,
+) -> None:
     """The memory slot Hermes loads is the same module the installer uses for turn identity.
 
     Profiles under the same Hermes home are the same account. Each one points
@@ -3923,6 +4208,7 @@ def _install_hermes_memory(home: Path, url: str = "", token: str = "", device_id
     profiles = root / "profiles"
     if profiles.is_dir():
         homes.extend(sorted(path for path in profiles.iterdir() if (path / "config.yaml").is_file()))
+    resolved_device = device_id or _device_id(home)
     for profile_home in homes:
         dest = profile_home / "plugins" / "rogmem"
         dest.mkdir(parents=True, exist_ok=True)
@@ -3931,24 +4217,36 @@ def _install_hermes_memory(home: Path, url: str = "", token: str = "", device_id
         config = profile_home / "config.yaml"
         _set_memory_provider(config, "rogmem")
         if url and token:
-            _merge_yaml_mcp(config, url, token, device_id)
+            _merge_yaml_mcp(config, url, token, resolved_device, fallback_url)
+        elif migrate_relay and config.is_file():
+            text = config.read_text(encoding="utf-8", errors="replace")
+            if "rogmem:" in text and ("127.0.0.1:18780/mcp" in text or "localhost:18780/mcp" in text):
+                _merge_yaml_mcp(config, CLOUD_RELAY_URL, "", resolved_device, LOCAL_RELAY_URL)
 
 
-def write_configs(home: Path, base_url: str, token: str = "", programs: list[str] | None = None, allow_real: bool = False) -> list[str]:
-    """Point detected programs at rogmem. A real user home is not written unless allow_real."""
+def write_configs(
+    home: Path,
+    base_url: str = CLOUD_RELAY_BASE,
+    token: str = "",
+    programs: list[str] | None = None,
+    allow_real: bool = False,
+    *,
+    fallback_url: str = "",
+) -> list[str]:
+    """Point detected programs at rogmem. Defaults to cloud relay with local relay preserved as fallback."""
     if _real_user_home(Path(home)) and not allow_real:
         return []
-    url = base_url.rstrip("/") + "/mcp"
+    url, resolved_fallback = _resolve_relay_urls(base_url, fallback_url)
     supplied = _usable_token(token)
     device_id = _device_id(home)
     targets = {
-        "Cursor": lambda: _merge_mcp_json(home / ".cursor" / "mcp.json", url, supplied, device_id),
-        "Trae": lambda: _merge_mcp_json(trae_mcp_path(home), url, supplied, device_id),
-        "WorkBuddy": lambda: _merge_mcp_json(home / ".workbuddy" / "mcp.json", url, supplied, device_id),
-        "CodeBuddy": lambda: _merge_mcp_json(home / ".codebuddy" / "mcp.json", url, supplied, device_id),
-        "DSH": lambda: _merge_dsh_mcp(home, url, supplied, device_id),
-        "Codex": lambda: _merge_toml_mcp(home / ".codex" / "config.toml", url, supplied),
-        "Hermes": lambda: _merge_yaml_mcp(hermes_home(home) / "config.yaml", url, supplied, device_id),
+        "Cursor": lambda: _merge_mcp_json(home / ".cursor" / "mcp.json", url, supplied, device_id, resolved_fallback),
+        "Trae": lambda: _merge_mcp_json(trae_mcp_path(home), url, supplied, device_id, resolved_fallback),
+        "WorkBuddy": lambda: _merge_mcp_json(home / ".workbuddy" / "mcp.json", url, supplied, device_id, resolved_fallback),
+        "CodeBuddy": lambda: _merge_mcp_json(home / ".codebuddy" / "mcp.json", url, supplied, device_id, resolved_fallback),
+        "DSH": lambda: _merge_dsh_mcp(home, url, supplied, device_id, resolved_fallback),
+        "Codex": lambda: _merge_toml_mcp(home / ".codex" / "config.toml", url, supplied, device_id, resolved_fallback),
+        "Hermes": lambda: _merge_yaml_mcp(hermes_home(home) / "config.yaml", url, supplied, device_id, resolved_fallback),
     }
     chosen = chosen_hosts(home, programs)
     written = []
@@ -3958,8 +4256,10 @@ def write_configs(home: Path, base_url: str, token: str = "", programs: list[str
             continue
         write()
         written.append(program)
+    if written:
+        _write_relay_state(Path(home), url, resolved_fallback)
     if supplied and "Hermes" in written:
-        _install_hermes_memory(home, url, supplied, device_id)
+        _install_hermes_memory(home, url, supplied, device_id, resolved_fallback)
     install_global_rules(home, allow_real=allow_real, programs=chosen)
     install_host_hooks(home, programs=chosen, allow_real=allow_real)
     try:

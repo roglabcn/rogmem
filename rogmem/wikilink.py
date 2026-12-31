@@ -205,11 +205,11 @@ def sync_wikilinks(
     *,
     active: bool = True,
     index: dict[str, str | None] | None = None,
-) -> None:
+) -> bool:
     """Replace this page's outgoing wiki links so they match ``[[ ]]`` in the body.
 
     一次巡检要走过每一页。调用方把已经算好的 ``index`` 传进来，这里就不再一页重读
-    整张 crystallizations 去拼同一份索引。
+    整张 crystallizations 去拼同一份索引。返回是否真的改写了 edges，便于无改动页跳过空提交。
     """
     wanted = target_ids(con, body, crystal_id, index) if active else []
     keep = set(wanted)
@@ -217,11 +217,13 @@ def sync_wikilinks(
         "SELECT id, dst FROM edges WHERE src=? AND kind=? AND ended=0",
         (crystal_id, LINK_KIND),
     ).fetchall()
+    changed = False
     for row in rows:
         if row["dst"] in keep:
             keep.discard(row["dst"])
             continue
         con.execute("UPDATE edges SET ended=1 WHERE id=?", (row["id"],))
+        changed = True
     for dest in wanted:
         if dest not in keep:
             continue
@@ -229,6 +231,8 @@ def sync_wikilinks(
             "INSERT INTO edges(id,src,dst,kind,statement_id,ended) VALUES(?,?,?,?,?,0)",
             (secrets.token_hex(8), crystal_id, dest, LINK_KIND, ""),
         )
+        changed = True
+    return changed
 
 
 def linked_pages(con: sqlite3.Connection, crystal_id: str) -> tuple[list[dict], list[dict]]:

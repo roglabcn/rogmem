@@ -1,65 +1,61 @@
-"""Plan A companion: toggle the hidden 极空间 ROGMEM remote-access window.
+"""Toggle the 极空间 ROGMEM remote-access window from the desktop.
 
-The guardian hides each *new* tunnel window once (SW_HIDE keeps the window and
-the tunnel alive) and then leaves it alone. This desktop shortcut is the user's
-control: hidden -> show, visible -> hide again. It also writes an explicit
-whitelist so a guardian restart cannot re-hide the window.
-
-Closing this window still kills the tunnel — minimize or hide it instead.
+The page button hides it and leaves a tray icon. This shortcut asks the local
+door to do the same, so Windows and Mac share that path. Closing the window
+still kills the tunnel.
 """
 from __future__ import annotations
 
 import ctypes
+import subprocess
 import sys
 from pathlib import Path
 
-HERE = Path(__file__).resolve().parent
-sys.path.insert(0, str(HERE))
-import door_guardian as guardian  # noqa: E402  (module-level definitions only)
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
 
-KEEP_VISIBLE = HERE / "keep_visible_windows.json"
+from rogmem.channel_conceal import any_visible, applescript_string, live_windows, post_door, restore_hidden
 
 
 def notify(text: str) -> None:
-    """pythonw has no console; a small message box is the only feedback."""
-    try:
-        ctypes.windll.user32.MessageBoxW(0, text, "ROGMEM 窗口", 0x40)
-    except Exception:
-        pass
+    if sys.platform == "win32":
+        try:
+            ctypes.windll.user32.MessageBoxW(0, text, "ROGMEM", 0x40)
+        except Exception:
+            pass
+        return
+    if sys.platform != "darwin":
+        return
+    shown = text.replace("\r", " ").replace("\n", " ")
+    subprocess.run(
+        ["osascript", "-e", f'display dialog {applescript_string(shown)} with title "ROGMEM" buttons {{"好"}} default button 1'],
+        check=False,
+    )
 
 
 def main() -> int:
-    windows = guardian.channel_windows()
-    if not windows:
-        notify(
-            "没找到 ROGMEM 远程访问窗口。\n"
-            "请先在极空间里点一次「远程访问 → ROGMEM」，新窗口会出现并自动隐藏。"
-        )
+    windows = live_windows()
+    try:
+        found = windows.find()
+    except OSError:
+        found = []
+    if not found:
+        notify("没找到 ROGMEM 远程访问窗口。请先在极空间里点一次「远程访问 → ROGMEM」。")
         return 1
-
-    u32 = guardian._win()[0]
-    visible = [h for h in windows if u32.IsWindowVisible(h)]
-    if visible:
-        # Already visible (including minimized): put it back into the hidden
-        # state. SW_HIDE is NOT close — the tunnel stays up.
-        for hwnd in visible:
-            u32.ShowWindow(hwnd, 0)
-        notify(
-            "ROGMEM 窗口已重新隐藏，没有关闭，记忆隧道仍然通。\n\n"
-            "再双击一次本快捷方式可把它显示回来；不要点 × 关闭窗口。"
-        )
-        return 0
-
-    keep = guardian.read_keep_visible()
-    for hwnd in windows:
-        u32.ShowWindow(hwnd, 9)  # SW_RESTORE
-        u32.ShowWindow(hwnd, 5)  # SW_SHOW
-        keep.add(hwnd)
-    guardian.write_json_atomic(KEEP_VISIBLE, sorted(keep))
-    notify(
-        "已找回 ROGMEM 窗口。守护只会自动隐藏新窗口一次，之后不会再藏它。\n\n"
-        "再双击一次本快捷方式可重新隐藏；不要点 × 关闭：关闭会拆掉记忆中枢的隧道。"
-    )
+    if any_visible(windows):
+        if post_door("hide"):
+            notify("已隐藏。点系统托盘图标可重新打开。不要点 × 关闭窗口。")
+            return 0
+        notify("本机门口没有在运行，窗口仍在。")
+        return 1
+    try:
+        restore_hidden(windows)
+    except OSError:
+        notify("没有把窗口打开。")
+        return 1
+    post_door("show")
+    notify("已重新打开。")
     return 0
 
 

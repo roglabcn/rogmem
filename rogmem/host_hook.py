@@ -22,6 +22,8 @@ from urllib.request import Request, urlopen
 
 PACKET_MARK = "【rogmem 历史包】"
 PLUGIN_HEADER = "X-Rogmem-Plugin"
+CLOUD_RELAY_URL = "https://mcp.roglab.cn/mcp"
+LOCAL_RELAY_URL = "http://127.0.0.1:18780/mcp"
 
 
 def _plugin_version_at(home: Path) -> str:
@@ -319,6 +321,107 @@ def _endpoint(home: Path, program: str) -> tuple[str, str, str]:
     return url, token, device or _device_id(home)
 
 
+def _fallback_url(home: Path, program: str, primary_url: str) -> str:
+    """Preserved local relay URL for fallback when cloud relay is unavailable. Never mutates config."""
+    candidate = ""
+    if program in {"Cursor", "Trae", "WorkBuddy", "CodeBuddy"}:
+        path = (
+            _trae_mcp_path(home)
+            if program == "Trae"
+            else home / f".{program.lower()}" / "mcp.json"
+        )
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+            server = (data.get("mcpServers") or {}).get("rogmem") if isinstance(data, dict) else None
+            if isinstance(server, dict):
+                candidate = str(server.get("fallback_url") or "").strip()
+        except (OSError, json.JSONDecodeError):
+            candidate = ""
+    elif program == "DSH":
+        try:
+            data = json.loads((home / ".rogmem" / "hosts" / "DSH.json").read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                candidate = str(data.get("fallback_url") or "").strip()
+        except (OSError, json.JSONDecodeError):
+            candidate = ""
+    elif program == "Codex":
+        try:
+            lines = (home / ".codex" / "config.toml").read_text(encoding="utf-8").splitlines()
+            start = next((i for i, line in enumerate(lines) if line.strip() == "[mcp_servers.rogmem]"), None)
+            if start is not None:
+                for line in lines[start + 1 :]:
+                    if line.startswith("["):
+                        break
+                    stripped = line.strip()
+                    if stripped.startswith("# fallback_url") and "=" in stripped:
+                        candidate = stripped.split("=", 1)[1].strip().strip("\"'")
+                        break
+                    if stripped.startswith("fallback_url") and "=" in stripped:
+                        candidate = stripped.split("=", 1)[1].strip().strip("\"'")
+                        break
+        except OSError:
+            candidate = ""
+    else:
+        try:
+            text = _hermes_config(home).read_text(encoding="utf-8")
+            block = _yaml_block(text, "rogmem")
+            candidate = _yaml_value(block, "fallback_url")
+        except OSError:
+            candidate = ""
+    if not candidate:
+        try:
+            state = json.loads((home / ".rogmem" / "relay.json").read_text(encoding="utf-8"))
+            if isinstance(state, dict):
+                candidate = str(state.get("local_relay") or "").strip()
+        except (OSError, ValueError):
+            candidate = ""
+    if not candidate and primary_url.rstrip("/").lower() == CLOUD_RELAY_URL:
+        candidate = LOCAL_RELAY_URL
+    if candidate and candidate.rstrip("/") == primary_url.rstrip("/"):
+        return ""
+    return candidate
+
+
+def _local_hub_url(home: Path, program: str, primary_url: str) -> str:
+    """Non-MCP hub routes (/skills, /host/incidents) use the local door when primary is cloud relay."""
+    if primary_url.rstrip("/").lower() == CLOUD_RELAY_URL:
+        return _fallback_url(home, program, primary_url) or LOCAL_RELAY_URL
+    return primary_url
+
+
+def _is_auth_error(exc: Exception) -> bool:
+    from urllib.error import HTTPError
+
+    if isinstance(exc, HTTPError) and exc.code in (401, 403):
+        return True
+    cause = getattr(exc, "__cause__", None)
+    return isinstance(cause, HTTPError) and cause.code in (401, 403)
+
+
+def _mcp_with_fallback(
+    home: Path,
+    program: str,
+    url: str,
+    token: str,
+    device: str,
+    name: str,
+    arguments: dict,
+    timeout: float | None = None,
+) -> dict:
+    try:
+        return _mcp(url, token, device, name, arguments, timeout)
+    except Exception as exc:
+        if _is_auth_error(exc):
+            raise
+        fallback = _fallback_url(home, program, url)
+        if not fallback:
+            raise
+        try:
+            return _mcp(fallback, token, device, name, arguments, timeout)
+        except Exception:
+            raise exc
+
+
 def _enrolled(home: Path, program: str) -> bool:
     """True when this host is pointed at a hub and holds its key. An unenrolled host says nothing."""
     url, token, _device = _endpoint(home, program)
@@ -500,7 +603,7 @@ def _core_text(home: Path, program: str, project: str = "") -> str:
     arguments = {}
     if project:
         arguments["project"] = project
-    body = _mcp(url, token, device, "core", arguments)
+    body = _mcp_with_fallback(home, program, url, token, device, "core", arguments)
     return _tool_text(body)
 
 
@@ -707,8 +810,26 @@ def _flush(home: Path, program: str, rows: list[dict], timeout: float = _DRAIN_U
         if project:
             arguments["project"] = project
         try:
-            ok = _submit_ok(_mcp(url, token, device, "submit_turn", arguments, timeout))
-        except Exception:
+            ok = _submit_ok(_mcp_with_fallback(home, program, url, token, device, "submit_turn", arguments, timeout))
+        except Exception as exc:
+            try:
+                incidents = _host_incidents()
+                classify_error = incidents.classify_error
+                record_incident = incidents.record_incident
+
+                cat, code = classify_error(exc)
+                record_incident(
+                    home,
+                    host_name=program,
+                    error_category=cat,
+                    error_code=code,
+                    device_id=device,
+                    plugin_version=_plugin_version_at(home),
+                    target_url=url,
+                    detail=f"submit_turn: {exc}",
+                )
+            except Exception:
+                pass
             return pending
         if not ok:
             return pending
@@ -745,6 +866,10 @@ def drain_outbox(home: Path, timeout: float = _DRAIN_UPLOAD_TIMEOUT) -> int:
     with _OutboxLock(path):
         current = _read_outbox(path)
         _write_outbox(path, [row for row in current if _turn_key(row) not in sent])
+    try:
+        _host_incidents().piggyback_upload(home, timeout=min(float(timeout), 2.0))
+    except Exception:
+        pass
     return len(sent)
 
 
@@ -880,6 +1005,14 @@ def _reveal_plugin(script: Path) -> None:
             return
 
 
+def _host_incidents():
+    """Import the black-box module even when this hook runs as the installed rogmem.py."""
+    _reveal_plugin(Path(__file__).resolve())
+    import importlib
+
+    return importlib.import_module("rogmem.host_incidents")
+
+
 def _skill_hint(home: Path, program: str, need: str) -> tuple[str, list]:
     """Align the shared library for this turn. Failure leaves the agent on local skills."""
     try:
@@ -897,7 +1030,8 @@ def _skill_hint(home: Path, program: str, need: str) -> tuple[str, list]:
     except Exception:
         url = token = device = ""
     try:
-        return prepare(Path(home), need=need, base_url=url, token=token, device=device, timeout=0.8)
+        hub_url = _local_hub_url(home, program, url) if url else ""
+        return prepare(Path(home), need=need, base_url=hub_url, token=token, device=device, timeout=0.8)
     except Exception:
         return "", []
 
@@ -922,26 +1056,117 @@ def _opening_packet(home: Path, program: str, session_id: str, project: str) -> 
     claim = _marker(home, program, session_id, "claim")
     if not _claim(claim):
         return "", "skip"
+    core_exc: Exception | None = None
     try:
         text = _core_text(home, program, project)
-    except Exception:
+    except Exception as exc:
+        core_exc = exc
         text = ""
     if text:
         _save_packet(home, program, project, text)
         _remember(ok_mark, "ok\n")
         notice = _plugin_notice(text)
         _remember(home / ".rogmem" / "hook-core" / "plugin-verdict.txt", (notice or "current") + "\n")
+        try:
+            incidents = _host_incidents()
+
+            if incidents.blackbox_path(home).is_file():
+                u, tok, dev = _endpoint(home, program)
+                incidents.upload_pending(home, url=_local_hub_url(home, program, u), token=tok, device=dev, timeout=1.0)
+        except Exception:
+            pass
         head = f"{PACKET_MARK}\n【rogmem 插件】{notice}\n" if notice else f"{PACKET_MARK}\n"
         return f"{head}{text}", "packet"
+    enrolled = _enrolled(home, program)
+    # Decide this without importing the plugin: revoked keys must not receive
+    # cached memory even when the black-box module cannot be loaded.
+    auth_code = 0
+    if core_exc is not None:
+        from urllib.error import HTTPError
+
+        if isinstance(core_exc, HTTPError) and core_exc.code in (401, 403):
+            auth_code = int(core_exc.code)
+        elif isinstance(core_exc.__cause__, HTTPError) and core_exc.__cause__.code in (401, 403):
+            auth_code = int(core_exc.__cause__.code)
+    if auth_code:
+        try:
+            if enrolled:
+                u, _tok, dev = _endpoint(home, program)
+                _host_incidents().record_incident(
+                    home,
+                    host_name=program,
+                    error_category="auth_failed",
+                    error_code=f"HTTP_{auth_code}",
+                    device_id=dev,
+                    plugin_version=_plugin_version_at(home),
+                    target_url=u,
+                    detail=f"core: HTTP_{auth_code}",
+                )
+        except Exception:
+            pass
+        _remember(down_mark, "down\n")
+        return "", "down"
     # A host whose key was taken away gets nothing from the cache either.
-    at, cached = _cached_packet(home, program, project) if _enrolled(home, program) else ("", "")
-    if cached:
-        _remember(ok_mark, "cache\n")
-        note = (
-            f"（记忆中枢这次没有及时回答。下面是 {at} 装入过的同一份历史包；"
-            "在那之后的事，先 search 核对再答。）"
-        )
-        return f"{PACKET_MARK}\n{note}\n{cached}", "cache"
+    at, cached = _cached_packet(home, program, project) if enrolled else ("", "")
+    auth_denied = False
+    if enrolled:
+        try:
+            incidents = _host_incidents()
+            classify_error = incidents.classify_error
+            format_stale_notice = incidents.format_stale_notice
+            record_incident = incidents.record_incident
+            stale_age_seconds = incidents.stale_age_seconds
+
+            u, _tok, dev = _endpoint(home, program)
+            pver = _plugin_version_at(home)
+            if core_exc is not None:
+                cause_cat, err_code = classify_error(core_exc)
+            else:
+                cause_cat, err_code = "empty_response", "EMPTY_CORE"
+            if cause_cat == "auth_failed":
+                auth_denied = True
+                record_incident(
+                    home,
+                    host_name=program,
+                    error_category="auth_failed",
+                    error_code=err_code,
+                    device_id=dev,
+                    plugin_version=pver,
+                    target_url=u,
+                    detail=f"core: {err_code}",
+                )
+                _remember(down_mark, "down\n")
+                return "", "down"
+            if cached:
+                age = stale_age_seconds(at)
+                record_incident(
+                    home,
+                    host_name=program,
+                    error_category="stale_fallback",
+                    error_code=err_code,
+                    device_id=dev,
+                    plugin_version=pver,
+                    target_url=u,
+                    stale_age=age,
+                    detail=f"cause={cause_cat}",
+                )
+                _remember(ok_mark, "cache\n")
+                note = format_stale_notice(age)
+                return f"{PACKET_MARK}\n{note}\n{cached}", "cache"
+            record_incident(
+                home,
+                host_name=program,
+                error_category=cause_cat,
+                error_code=err_code,
+                device_id=dev,
+                plugin_version=pver,
+                target_url=u,
+                detail=str(core_exc or "empty core response"),
+            )
+        except Exception:
+            if cached and not (auth_code or auth_denied):
+                _remember(ok_mark, "cache\n")
+                return f"{PACKET_MARK}\n【已降级：中枢未连通，使用本地旧记忆包】\n{cached}", "cache"
     _remember(down_mark, "down\n")
     return "", "down"
 
@@ -989,6 +1214,7 @@ def handle(payload: dict, *, home: Path, program: str) -> dict:
             context = f"{context}\n\n{hint}" if context else hint
         if uses:
             try:
+                _reveal_plugin(Path(__file__).resolve())
                 from rogmem.skill_hub import enqueue_uses
 
                 enqueue_uses(Path(home), program=program, session_id=session_id, need=need, uses=uses)

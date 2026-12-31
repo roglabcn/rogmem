@@ -30,6 +30,7 @@ ERROR_MESSAGES = {
     "schema": "核对源内容格式不被支持",
     "too_large": "核对源返回数据过大",
     "line_absent": "核对源里没有当前正式版本",
+    "private_unavailable": "发布机无法读取私仓，请检查 GitHub 读取权限和网络",
     "unknown": "核对没有完成",
 }
 
@@ -80,6 +81,36 @@ def select_latest_from_tags(tags, suffix: str) -> str:
             best_key = key
             best = text
     return best
+
+
+def github_server_tag(rows: list, suffix: str) -> str:
+    """The same GitHub REST release rules on the publisher and on public hubs."""
+    return select_latest_from_tags(
+        (row.get("tag_name") for row in rows if isinstance(row, dict)
+         and row.get("draft") is False and row.get("prerelease") is False
+         and row.get("published_at")),
+        suffix,
+    )
+
+
+def snapshot_view(local: str, snapshot: dict) -> dict:
+    """A publisher observation is never a live query from the server."""
+    from rogmem.version import PRIVATE_RELEASE_REPO
+
+    tag = snapshot.get("tag", "")
+    kind = snapshot.get("error_kind", "")
+    view = present(
+        local, latest=tag, last_success_at=snapshot.get("checked_at", ""),
+        last_fail_at=snapshot.get("failed_at", ""), error_kind=kind,
+        source_url=f"https://github.com/{PRIVATE_RELEASE_REPO}/releases",
+    )
+    view.update(repository=PRIVATE_RELEASE_REPO, cached_only=True)
+    if not kind and tag:
+        view.update(display=tag, freshness="snapshot", error_kind="snapshot",
+                    snapshot_relation=relation(local, tag))
+    elif not kind:
+        view["display"] = "尚未收到发布机核对结果"
+    return view
 
 
 def online_tag(tags, line: str, fallback: str = "") -> str:

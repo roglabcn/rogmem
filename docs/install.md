@@ -28,7 +28,7 @@
 | 端口 | 生成的 Compose 只有 `18080:18080`，`ROGMEM_RELEASE` 为 `PUB`，没有 `ROGMEM_NO_PASSWORD` | 18080 已被别的容器占用：停止并告诉用户。不要改成别的端口 |
 | 项目 | 极空间上还没有 id 为 `rogmem` 的项目，并且命令带了 `--confirm-absent` | 已有同名项目：停止，问这是不是要升级的那一份。不要重建，不要删卷 |
 | 上传之后 | 脚本打印「请到极空间确认」，并给出 tar 在个人空间中的路径和本地 Compose 路径 | 人还没在网页里新建项目：停止。脚本不会自己创建或重建项目 |
-| 启动后 | 用户给出的入口上，`/healthz` 满足 `ok=true`、`service=rogmem`、`embed=fastembed`、`password_ready=true`，`version` 为 `V1-<这次打包时间>-PUB` | 打不开、`service` 不是 `rogmem`、口令未就绪：停止。不要为了通过去改检查 |
+| 启动后 | 用户给出的入口上，`/healthz` 满足 `ok=true`、`service=rogmem`、`embed=fastembed`、`password_ready=true`，`version` 为 `S-V1-<这次打包时间>-PUB` | 打不开、`service` 不是 `rogmem`、口令未就绪：停止。不要为了通过去改检查 |
 | 宿主 | `python3.12 -m rogmem hosts scan` 列出已安装程序。用户点名之后才 `hosts connect --confirm --grant` | 18780 上已是另一个 `hub`：停止，让用户关掉占用进程。不要改端口。用户没点名程序：停止 |
 | 历史 | 只在用户说出同意后运行 `history upload --confirm` | 没这句话：停止在 `history preview`。不要跑 `history follow` |
 
@@ -46,7 +46,7 @@ python3 scripts/install_zspace.py \
   --confirm-absent
 ```
 
-资源默认是保守值：2 核、4G、预算 `0.5`。这是 Compose 里的上限，不是「每台机器都按 6 核 / 12G」。6 核、12G、预算 0.75 只属于一台 8 核 16GB 的机器。机器更大或更小，用参数改上限，不要改端口：
+资源默认是保守值：2 核、4G、预算 `0.5`。这是 Compose 里的上限。机器更大或更小，用参数改上限，不要改端口：
 
 ```bash
 python3 scripts/install_zspace.py \
@@ -74,7 +74,9 @@ python3 scripts/install_zspace.py \
 curl -sS "$ORIGIN/healthz"
 ```
 
-要通过：`ok` 为 true，`service` 为 `rogmem`，`embed` 为 `fastembed`，`password_ready` 为 true，`version` 为 `V1-` 加上这次 10 位打包时间再加 `-PUB`。镜像里没有 `BUILD_STAMP` 时，版本是 `V1-未打包`。
+要通过：`ok` 为 true，`service` 为 `rogmem`，`embed` 为 `fastembed`，`password_ready` 为 true，`version` 为 `S-V1-` 加上这次 10 位打包时间再加 `-PUB`。未打包的服务器显示 `S-V1-未打包`。
+
+关于页区分本机运行版本和已发布的服务器版本。这份安装默认由中枢匿名核对公开仓 `roglabcn/rogmem` 的正式服务器 Release，不需要 GitHub 密钥。插件 `P-`、草稿和预发布不参与服务器比较。
 
 首次启动会在数据卷写下 `admin.password`（权限 600），内容是初始口令 `Rogmem@2026`。管理台默认免密，可直接进入。在基础设置设了密码，或关掉免密之后，管理写操作才检查口令。关掉免密会让已经打开的管理会话失效，之后未登录再打开要先到登录页。`/healthz`、`/host-bootstrap`、`/host-client.whl` 不需要管理口令。`/mcp` 要各宿主自己的钥匙。
 
@@ -119,11 +121,11 @@ python3.12 -m rogmem history preview
 | `PORT` | 容器内监听端口。Compose 里是 `18080` |
 | `ROGMEM_DATA` | 数据目录。容器里是 `/data` |
 | `ROGMEM_SCAN` | 扫描目录。容器里是 `/scan` |
-| `ROGMEM_RELEASE` | 只认 `PUB` 或 `PRE`。这份安装用 `PUB` |
+| `ROGMEM_RELEASE` | 这份安装用 `PUB` |
 | `ROGMEM_BUDGET` | 这一进程可以用的机器比例。示例是 `0.5` |
 | `HF_ENDPOINT` | 构建时下载向量模型的地址。默认镜像站 |
 | `ROGMEM_EMBED` | 向量实现。镜像里是 fastembed |
-| `ROGMEM_RELEASES_URL` | 关于页的发布列表。空着时关于页读不到列表 |
+| `ROGMEM_RELEASES_URL` | 可选的可信 HTTPS 自定义发布清单地址，优先于已保存的地址；都不配置时按上述默认方式核对。不要在地址里放密钥 |
 | `ZSPACE_CLI` | 官方 `zspace-cli` 的路径。找不到就停 |
 | `ZSPACE_PROFILE` | 你自己的登录 profile。不要沿用别人的名字 |
 

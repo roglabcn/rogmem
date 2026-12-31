@@ -28,6 +28,7 @@ duration of this process", and plays no part in production.
 from __future__ import annotations
 
 import ipaddress
+import json
 import os
 import socket
 import ssl
@@ -38,6 +39,7 @@ from typing import Optional
 from urllib.parse import urlsplit
 
 from rogmem.release_manifest import MAX_RESPONSE_BYTES, MAX_URL_LENGTH
+from rogmem.version import PUBLIC_RELEASE_REPO
 
 ENV_SOURCE_URL = "ROGMEM_RELEASES_URL"
 ENV_ALLOW_LOOPBACK = "ROGMEM_ALLOW_LOOPBACK_SOURCE"
@@ -45,6 +47,7 @@ MAX_REDIRECTS = 3
 DEFAULT_CONNECT_TIMEOUT = 3.0
 DEFAULT_READ_TIMEOUT = 5.0
 USER_AGENT = "rogmem/release-probe"
+PUBLIC_RELEASES_URL = f"https://api.github.com/repos/{PUBLIC_RELEASE_REPO}/releases"
 
 _BLOCKED_NETS = [
     ipaddress.ip_network(cidr)
@@ -88,6 +91,8 @@ class FetchOutcome:
     body: Optional[bytes] = None
     etag: str = ""
     status: int = 0
+    has_next: bool = False
+    tag: str = ""
 
 
 def _is_literal_private_host(host: str) -> bool:
@@ -327,7 +332,8 @@ def _one_hop(
             if body_kind == "too_large":
                 return FetchOutcome(kind="too_large", status=status), None
             etag_new = response.getheader("ETag") or ""
-            return FetchOutcome(kind="ok", body=body, etag=etag_new, status=status), None
+            has_next = 'rel="next"' in (response.getheader("Link") or "")
+            return FetchOutcome(kind="ok", body=body, etag=etag_new, status=status, has_next=has_next), None
         if kind == "not_modified":
             try:
                 response.read()
@@ -361,6 +367,7 @@ def fetch_manifest(
     etag: Optional[str] = None,
     timeout_connect: float = DEFAULT_CONNECT_TIMEOUT,
     timeout_read: float = DEFAULT_READ_TIMEOUT,
+    allow_redirects: bool = True,
 ) -> FetchOutcome:
     """Fetch with budgets, ETag, SSRF-aware DNS check, and pinned socket.
 
@@ -377,7 +384,7 @@ def fetch_manifest(
         outcome, location = _one_hop(current, etag, timeout_connect, timeout_read)
         if outcome is not None:
             return outcome
-        if not location:
+        if not location or not allow_redirects:
             return FetchOutcome(kind="network")
         if location.startswith("/"):
             parts = urlsplit(current)
@@ -389,3 +396,34 @@ def fetch_manifest(
         except SourceError:
             return FetchOutcome(kind="network")
     return FetchOutcome(kind="network")
+
+
+def fetch_public_releases() -> FetchOutcome:
+    """Only query the public repo. A page ETag cannot validate the other pages."""
+    from rogmem.release_parser import github_server_tag
+
+    deadline = time.monotonic() + DEFAULT_CONNECT_TIMEOUT + DEFAULT_READ_TIMEOUT
+    rows = []
+    # Follow GitHub pagination without trusting a Link target or partial results.
+    for page in range(1, 31):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return FetchOutcome("timeout")
+        result = fetch_manifest(
+            f"{PUBLIC_RELEASES_URL}?per_page=30&page={page}", allow_redirects=False,
+            timeout_connect=min(DEFAULT_CONNECT_TIMEOUT, remaining),
+            timeout_read=min(DEFAULT_READ_TIMEOUT, remaining),
+        )
+        if result.kind != "ok":
+            return result
+        try:
+            batch = json.loads(result.body or b"")
+        except (ValueError, RecursionError):
+            return FetchOutcome("parse")
+        if not isinstance(batch, list):
+            return FetchOutcome("schema")
+        rows.extend(batch)
+        if not result.has_next:
+            tag = github_server_tag(rows, "PUB")
+            return FetchOutcome("ok", tag=tag) if tag else FetchOutcome("line_absent")
+    return FetchOutcome("too_large")

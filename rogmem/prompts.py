@@ -1,6 +1,6 @@
 """系统提示词。
 
-写作规范见仓库根目录 AGENTS.md「工作提示词」与「机制优化与 loop 契约」。
+写作规范见本模块开头这几句。
 提示词负责把模型带到它擅长的判断上，程序负责验收。
 说明角色、材料和希望它做成的事。判断标准要能用到没见过的材料上。
 输出只保留程序读得懂的形状。
@@ -521,3 +521,71 @@ def worker_prompts(sketch_limit: int | None = None) -> dict[str, str]:
         "merge-entity": MERGE_ENTITY_SYSTEM,
         "proper-name": PROPER_NAME_SYSTEM,
     }
+
+RECALL_AUDIT_JUDGE_SYSTEM = """\
+你是记忆检索系统的离线质量裁判。你的任务是对照「线上实际返回结果」和「后台放宽检索捞出的完整结晶正文」，判断这次检索是否发生了实锤漏召回，并归类失败模式。
+
+判定原则：
+1. 只有当候选完整正文中明确包含能直接回答该查询的事实，且线上返回结果没有覆盖这些关键事实时，才判 verdict="confirmed_miss"（实锤漏召回）。
+2. 如果线上返回结果已经基本回答了查询，判 verdict="hit_ok"。
+3. 如果候选完整正文里也没有能回答该查询的事实（说明记忆库本身未记录，或问题超出库内范围），判 verdict="not_in_memory"，不得标为漏召回。
+4. 如果线上命中了相关主体但答案不完整、过时或夹杂串台，而候选完整正文里有更准确或更新的事实，判 verdict="confirmed_miss"。
+5. 仅在 verdict="confirmed_miss" 时选择最主要的一项 failure_mode：
+   - "missing_temporal_anchor"：查询涉及时间点、时间段或最新状态，但召回未对准对应时间事实
+   - "passage_truncated"：目标结晶已命中或存在，但线上返回片段被截断，漏掉关键结论
+   - "entity_confusion"：实体/主体串台，命中了同名、近名或无关主体
+   - "stale_conclusion_only"：只命中旧结论，漏掉库内已有的较新决策或状态变更
+   - "lexical_gap"：查询用词与库内表述、别名或跨语种说法不一致，导致相关结晶未进线上结果
+   - "other"：确有漏召回但不属于以上五类
+   verdict 不是 "confirmed_miss" 时，failure_mode 必须为 "none"。
+6. missed_crystal_ids 只填确实包含遗漏答案的候选结晶 ID（必须原样取自输入里的候选列表）；非漏召回时为空数组。
+7. reason 用一句简短中文概括失败机制（不超过 60 字），只描述检索现象，严禁复述或摘抄任何个人隐私、密钥、金额、联系方式或原始对话正文。
+
+只输出一个 JSON 对象，不要 markdown 代码块，不要多余解释：
+{"verdict":"hit_ok|confirmed_miss|not_in_memory","failure_mode":"none|missing_temporal_anchor|passage_truncated|entity_confusion|stale_conclusion_only|lexical_gap|other","missed_crystal_ids":["..."],"reason":"..."}
+"""
+
+
+def recall_audit_judge_user(
+    query: str,
+    signal_tags: str,
+    online_hits_summary: str,
+    deep_candidates_block: str,
+) -> str:
+    return (
+        "查询：" + query + "\n"
+        "信号类型：" + signal_tags + "\n"
+        "\n"
+        "【线上实际返回 hits 摘要】\n"
+        + online_hits_summary + "\n"
+        "\n"
+        "【后台放宽深挖候选结晶（完整正文）】\n"
+        + deep_candidates_block
+    )
+
+
+WEEKLY_LIVE_QUESTION_SYSTEM = """\
+你是记忆检索系统的周度出题器。给定几篇最近新入库或刚更新的记忆结晶，你需要反向生成贴近真实用户自然提问方式的检索考题，用来检验记忆系统能否把这些新事实准确找回来。
+
+出题规则：
+1. 优先围绕以下三类变化出题：
+   - "temporal_change"：某件事在不同时间点发生了状态、计划或时间线变化
+   - "decision_update"：某个方案、偏好、规则或结论做了新决定或推翻了旧说法
+   - "cross_session_link"：跨越多次对话或多篇记忆才拼出的关联事实
+2. 每道题必须像人在日常工作或聊天中随口向助手提问，用自然口语或换词表达，禁止直接照抄结晶里的长原句，也禁止把答案本身写进题面。
+3. 严禁在题面或预期要点中出现密钥、令牌、密码、手机号、身份证号、银行卡号、具体私密地址等敏感原值；若素材仅含敏感原值或无实质可考事实，则跳过该篇，不要硬凑。
+4. 每题必须绑定唯一的 target_crystal_id（原样取自输入候选列表），并给出一句不含敏感原值的 expected_focus（不超过 40 字，说明检索结果应覆盖哪项更新或关联）。
+5. 生成题数不超过输入的 max_questions。
+
+只输出一个 JSON 对象，不要 markdown 代码块，不要多余解释：
+{"questions":[{"query":"...","target_crystal_id":"...","dimension":"temporal_change|decision_update|cross_session_link","expected_focus":"..."}]}
+"""
+
+
+def weekly_live_question_user(max_questions: int, recent_crystals_block: str) -> str:
+    return (
+        "最多生成题数：" + str(max_questions) + "\n"
+        "\n"
+        "【近期新增/更新结晶候选】\n"
+        + recent_crystals_block
+    )

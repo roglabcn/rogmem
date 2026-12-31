@@ -148,7 +148,7 @@ def login_page() -> str:
     口令交服务端校验：`POST /admin/login` 通过后才写入会话 cookie 并放行管理台。
     配色与圆角沿用管理台的设计 token 和品牌色。
     """
-    from rogmem.engine import INITIAL_ADMIN_PASSWORD
+    from rogmem.engine import INITIAL_ADMIN_PASSWORD, show_initial_admin_password
 
     page = """<!doctype html>
 <html lang="zh-CN" data-theme="dark"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>登录 · rogmem</title>
@@ -317,10 +317,11 @@ canvas#neural-network-canvas {
 <header class="top"><a class="brand" href="/admin/login" aria-label="ROGMEM">__BRAND__</a></header>
 <main class="login-panel" aria-label="登录">
 <div class="login-title">ROGMEM 私人记忆中枢</div>
+<input id="login-username" name="username" type="text" autocomplete="username" value="admin" readonly tabindex="-1" aria-hidden="true" style="position:absolute !important;width:1px !important;height:1px !important;min-width:0 !important;min-height:0 !important;margin:0 !important;padding:0 !important;border:0 !important;overflow:hidden;clip-path:inset(50%);white-space:nowrap;pointer-events:none;">
 <input id="password-input" class="password-input" name="password" type="password" placeholder="输入访问密码" autocomplete="current-password" spellcheck="false" aria-label="登录密码">
 <button id="login-button" class="login-button" type="button">立即登录</button>
 <p id="login-message" class="login-message" role="status" aria-live="polite"></p>
-<p class="login-hint">初始密码：__INITIAL__</p>
+__INITIAL_HINT__
 </main>
 <p class="login-legal">Copyright (c) 2026 by ROGLAB 顽皮实验室 (<a href="https://github.com/roglabcn/rogmem">https://github.com/roglabcn/rogmem</a>)<br><a href="https://www.roglab.cn">www.roglab.cn</a></p>
 <script type="importmap">
@@ -1300,7 +1301,7 @@ passwordInput.addEventListener('input', () => {
 """
     return (
         page.replace("__BRAND__", BRAND_LOCKUP_SVG)
-        .replace("__INITIAL__", esc(INITIAL_ADMIN_PASSWORD))
+        .replace("__INITIAL_HINT__", f'<p class="login-hint">初始密码：{esc(INITIAL_ADMIN_PASSWORD)}</p>' if show_initial_admin_password() else "")
     )
 
 
@@ -1340,11 +1341,69 @@ def when(value) -> str:
 def channel_bar() -> str:
     if not CHANNEL.get():
         return ""
-    return (
-        "<div class='channel-bar'>"
-        "为保障记忆服务通畅，本窗口可隐藏或最小化，请勿关闭。关闭本窗口，本机AGENT将无法连接ROGMEM记忆中枢！"
-        "</div>"
-    )
+    return """<div class="channel-bar"><span>为保障记忆服务通畅，本窗口可隐藏或最小化，请勿关闭。关闭本窗口，本机AGENT将无法连接ROGMEM记忆中枢！<strong id="channel-status" role="status"></strong></span><button type="button" class="channel-hide" id="hide-channel-page">隐藏本页</button></div>
+<script>
+(function () {
+  var btn = document.getElementById("hide-channel-page");
+  if (!btn) return;
+  var status = document.getElementById("channel-status");
+  var door = "http://127.0.0.1:18780";
+  async function local(path, method) {
+    var init = {method: method, mode: "cors", credentials: "omit", targetAddressSpace: "loopback"};
+    if (window.AbortSignal && AbortSignal.timeout) init.signal = AbortSignal.timeout(20000);
+    var req;
+    try {
+      req = new Request(door + path, init);
+    } catch (err) {
+      // Some WebViews reject the newer enum. A bare URL would silently become a GET.
+      delete init.targetAddressSpace;
+      req = new Request(door + path, init);
+    }
+    var res = await fetch(req);
+    if (!res.ok) throw new Error("door");
+    return res.json();
+  }
+  btn.addEventListener("click", async function () {
+    if (btn.disabled) return;
+    var release;
+    btn.disabled = true;
+    btn.textContent = "正在隐藏…";
+    status.textContent = "";
+    try {
+      var doc;
+      try { doc = window.top.document; } catch (err) {
+        throw {detail: "无法识别外层窗口，请在极空间远程访问专窗中操作，或手动最小化。"};
+      }
+      var who = await local("/client/whoami", "GET");
+      if (!who || who.page_marker !== true) {
+        throw {detail: "请更新本机 rogmem 插件，确认本机门口已换新版再重试。"};
+      }
+      // A title shared by two windows (or the channel cookie) cannot identify this click.
+      var bytes = crypto.getRandomValues(new Uint8Array(16));
+      var marker = "ROGMEM [" + Array.from(bytes, b => b.toString(16).padStart(2, "0")).join("") + "]";
+      var original = doc.title;
+      var href = doc.URL;
+      doc.title = marker;
+      release = function restore() {
+        window.removeEventListener("pagehide", restore);
+        if (doc.URL === href && doc.title === marker) doc.title = original;
+        release = null;
+      };
+      window.addEventListener("pagehide", release);
+      var data = await local("/client/hide-page?title=" + encodeURIComponent(marker), "POST");
+      if (!data || !data.ok || data.hidden !== 1 || data.tray !== true) {
+        throw {detail: (data && data.detail) || "未确认窗口和托盘状态，请检查本机插件后重试。"};
+      }
+    } catch (err) {
+      status.textContent = (err && err.detail) || "连不上本机插件。请确认门口已运行，并在网站设置中允许本地网络访问后重试。";
+    } finally {
+      if (release) release();
+      btn.disabled = false;
+      btn.textContent = "隐藏本页";
+    }
+  });
+})();
+</script>"""
 
 
 def _nav_model_health() -> str:
@@ -1390,8 +1449,19 @@ def _plugin_nudge_title(gap: dict) -> str:
     return f"本机 rogmem 插件是 {reported}，中枢最新是 {latest}"
 
 
+_PLUGIN_NUDGE_ICON = (
+    '<svg class="plugin-nudge-icon" viewBox="0 0 24 24" width="16" height="16" fill="none" '
+    'stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" '
+    'aria-hidden="true" focusable="false">'
+    '<circle cx="12" cy="12" r="9.25"/>'
+    '<path d="m8.25 12 3.75-3.75 3.75 3.75"/>'
+    '<path d="M12 16.25V8.5"/>'
+    "</svg>"
+)
+
+
 def _nav_plugin_nudge() -> str:
-    """A small mark before the version, only when this computer's plugin is behind."""
+    """An update icon before the version, only when this computer's plugin is behind."""
     viewer_id, viewer_name = VIEWER.get()
     if not viewer_id and not viewer_name:
         return ""
@@ -1406,7 +1476,7 @@ def _nav_plugin_nudge() -> str:
     title = _plugin_nudge_title(gap)
     return (
         '<button type="button" id="nav-plugin-update" class="plugin-nudge" '
-        f'aria-label="本机插件需要更新" title="{esc(title)}"></button>'
+        f'aria-label="本机插件需要更新" title="{esc(title)}">{_PLUGIN_NUDGE_ICON}</button>'
     )
 
 
@@ -1451,6 +1521,7 @@ def _plugin_update_script() -> str:
     bundle = json.dumps(shown)
     template = json.dumps(text, ensure_ascii=False)
     door = json.dumps(_LOCAL_INSTALLER)
+    nudge_icon = json.dumps(_PLUGIN_NUDGE_ICON)
     return f"""<script id="plugin-update-script">
 (function () {{
   var bundleRev = {bundle};
@@ -1498,6 +1569,7 @@ def _plugin_update_script() -> str:
     btn.className = "plugin-nudge";
     btn.setAttribute("aria-label", "本机插件需要更新");
     btn.title = nudgeTitle(gap);
+    btn.innerHTML = {nudge_icon};
     btn.onclick = openPluginUpdate;
     var parent = ver.parentNode;
     if (!parent) return;
@@ -2106,11 +2178,15 @@ header .ver-slot {{ margin-left: auto; display: inline-flex; align-items: center
 header .ver-slot .ver {{ margin-left: 0; }}
 header .plugin-nudge {{
   position: relative; flex: none; box-sizing: border-box;
-  width: 10px; height: 10px; min-height: 10px; padding: 0;
-  border: 0; border-radius: 50%; cursor: pointer;
-  background: var(--status-icon-warning);
+  display: inline-grid; place-items: center;
+  width: 20px; height: 20px; min-width: 20px; min-height: 20px; padding: 0; line-height: 0;
+  border: 0; border-radius: 6px; cursor: pointer;
+  background: transparent; color: var(--warning-text);
 }}
-header .plugin-nudge::after {{ content: ""; position: absolute; inset: -8px; border-radius: 50%; }}
+header .plugin-nudge::after {{ content: ""; position: absolute; inset: -6px -4px; border-radius: 8px; }}
+header .plugin-nudge:hover {{ background: var(--surface-hover); color: var(--warning-text); }}
+header .plugin-nudge:focus-visible {{ outline: 2px solid var(--focus-color); outline-offset: 2px; }}
+header .plugin-nudge .plugin-nudge-icon {{ display: block; width: 16px; height: 16px; }}
 header .model-health {{
   position: relative; flex: none; box-sizing: border-box;
   width: 10px; height: 10px; min-height: 10px;
@@ -2342,6 +2418,16 @@ h3 {{ font-size: 16px; line-height: 1.5; font-weight: 600; margin: 22px 0 8px; }
 .panel {{ padding: 24px; }}
 .settings-stack {{ display: flex; flex-direction: column; gap: 16px; }}
 .settings-form {{ padding: 0; overflow: hidden; }}
+#remote-mcp [hidden] {{ display: none !important; }}
+#remote-mcp .filters {{ align-items: flex-end; }}
+#remote-mcp .filters label {{ flex: 1 1 16em; min-width: 0; max-width: 36em; }}
+#remote-mcp [data-paired] > label {{ display: block; margin-bottom: 12px; }}
+#remote-mcp input[name="endpoint"] {{ box-sizing: border-box; width: 100%; min-width: 0; }}
+#remote-mcp textarea {{ display: block; width: 100%; max-width: 48em; box-sizing: border-box; margin-bottom: 8px; }}
+#remote-mcp [role="status"][data-state] {{ padding: 10px 12px; border: 1px solid currentColor; border-radius: 8px; font-size: 14px; font-weight: 600; }}
+#remote-mcp [role="status"][data-state="success"] {{ color: var(--success-text); background: var(--success-bg); }}
+#remote-mcp [role="status"][data-state="error"] {{ color: var(--danger-text); background: var(--danger-bg); }}
+#remote-mcp [role="status"][data-state="warning"] {{ color: var(--warning-text); background: var(--warning-bg); }}
 .setting-row {{ padding: 20px 24px 22px; }}
 .setting-row + .setting-row {{ border-top: 1px solid var(--border); }}
 .setting-row h2, .setting-block h2 {{ margin: 0 0 6px; font-size: 16px; line-height: 1.5; }}
@@ -2740,7 +2826,7 @@ button, .btn {{
   transition: background-color .15s ease, border-color .15s ease, color .15s ease, transform .15s ease;
 }}
 button:hover, .btn:hover {{ background: var(--primary-hover); text-decoration: none; }}
-button:active:not(:disabled):not(.lamp):not(.nav-fold):not(.nav-search):not(.toc-tab):not(.rev-tick):not(.pick-face):not(.pick-item):not(.nas-row):not(.nas-jump):not([role="menuitem"]),
+button:active:not(:disabled):not(.lamp):not(.nav-fold):not(.nav-search):not(.toc-tab):not(.rev-tick):not(.pick-face):not(.pick-item):not(.nas-row):not(.nas-jump):not([role="menuitem"]):not(.plugin-nudge),
 .btn:active {{ transform: scale(0.97); }}
 button:disabled, .btn:disabled {{ opacity: .45; cursor: not-allowed; }}
 button.quiet, .btn.quiet {{ background: var(--surface-base); color: var(--text-primary); border: 1px solid var(--border); }}
@@ -2821,7 +2907,11 @@ body.graph-screen header, body.graph-screen .channel-bar {{ flex: none; }}
 body.graph-screen main {{ flex: 1; min-height: 0; padding: 0; overflow: hidden; align-items: stretch; gap: 0; }}
 body.graph-screen .content {{ display: flex; flex-direction: column; height: 100%; min-height: 0; }}
 body.graph-screen #graph {{ flex: 1; width: 100%; height: auto; min-height: 0; }}
-.channel-bar {{ padding: 8px 16px; background: var(--notice-bg); color: var(--notice-text); border-bottom: 1px solid var(--notice-border); font-size: 13px; line-height: 1.5; }}
+.channel-bar {{ display: flex; align-items: center; gap: 12px; padding: 8px 16px; background: var(--notice-bg); color: var(--notice-text); border-bottom: 1px solid var(--notice-border); font-size: 13px; line-height: 1.5; }}
+.channel-bar span {{ flex: 1; min-width: 0; }}
+#channel-status:not(:empty) {{ display: block; }}
+.channel-bar .channel-hide {{ flex: none; margin-left: auto; min-height: 28px; padding: 2px 10px; font-size: 13px; background: transparent; color: var(--notice-text); border: 1px solid var(--notice-border); white-space: nowrap; }}
+.channel-bar .channel-hide:hover {{ background: color-mix(in srgb, var(--notice-text) 8%, transparent); }}
 form.inline {{ display: inline; }}
 tr.draft input {{ width: 100%; }}
 .about {{ padding: 0; border-top: 3px solid var(--brand); overflow: hidden; }}
@@ -3074,7 +3164,7 @@ html.rogmem-loading #rogmem-progress .bar {{
   .ov-figures, .ov-figures.three {{ grid-template-columns: 1fr; }}
   .ov-figures > div + div {{ border-left: 0; border-top: 1px solid var(--border); }}
 }}
-/* 顶部导航响应式（规格：docs/superpowers/specs/2026-11-12-responsive-top-navigation-design.md）
+/* 顶部导航响应式
    渐进增强：hide-desktop-nav / show-hamburger 一律挂在 html.nav-drawer-ready 下，
    JS 初始化失败或宿主不支持 <dialog> 时，退化为原生 <nav> 横排 + ≤760px 横滚现状。 */
 @media (max-width: 860px) {{
@@ -3386,6 +3476,13 @@ async function post(url, body, thenUrl) {{
     window.__costLeave = false;
     if (typeof window.__costResume === "function") window.__costResume();
     return false;
+  }}
+  if (url === '/admin/api/password') {{
+    const passwordForm = document.getElementById("login-password-form");
+    if (passwordForm) {{
+      passwordForm.elements.namedItem("current_password").value = "";
+      if (typeof window.preparePasswordChange === "function") window.preparePasswordChange(passwordForm);
+    }}
   }}
   window.__costLeave = true;
   if (typeof thenUrl === 'string' && thenUrl) {{
@@ -5168,6 +5265,7 @@ def source_detail(row: dict, statements: list[dict], mate: dict | None, origin: 
             ("同回合", mate_link),
         ]
     clock = _clock_note(row) if origin != "file" else ""
+    coverage_html = _coverage_note(row)
     cited = row.get("_cited")
     if cited is None:
         cited = _cited_from_statements(statements)
@@ -5201,10 +5299,30 @@ def source_detail(row: dict, statements: list[dict], mate: dict | None, origin: 
 <div class='panel'>
 {_meta_table(pairs)}
 {clock}
+{coverage_html}
 <nav class='wiki-tabs'>{section_tabs}</nav>
 {switched}
 </div>"""
     return page(title, origin, body)
+
+
+def _coverage_note(row: dict) -> str:
+    """Uncovered slices stay visible after markdown landing writes coverage=pages."""
+    coverage = row.get("coverage") or ""
+    uncovered = row.get("_uncovered_chunks") or []
+    if uncovered and coverage in {"partial", "pages"}:
+        items = "".join(
+            f"<li>片段 {esc(chunk.get('seq'))}：{esc(chunk.get('text'))}</li>" for chunk in uncovered
+        )
+        return (
+            "<p>已有结晶，还有切片没被引文盖住</p>"
+            f"<p>尚未覆盖的切片</p><ul>{items}</ul>"
+        )
+    if coverage == "complete" or (coverage == "pages" and not uncovered):
+        return "<p>应盖住的切片都已有落点</p>"
+    if coverage in {"partial", "pages"}:
+        return "<p>覆盖未齐</p>"
+    return ""
 
 
 def _clock_note(row: dict) -> str:
@@ -6787,6 +6905,8 @@ _HOST_FLEET_SCRIPT = r"""
 
 _HOST_COLUMNS = (
     "智能体名",
+    "连接方式",
+    "授权状态",
     "接入状态",
     "接入时间",
     "最近活跃",
@@ -6822,7 +6942,7 @@ _PLUGIN_LABELS = {"current": "最新", "outdated": "落后", "incompatible": "�
 
 def _plugin_cell(row: dict) -> str:
     """The plugin this host last reported, against the hub's. Only enabled hosts are judged."""
-    if row.get("status") != "启用":
+    if row.get("status") != "启用" or str(row.get("id")).startswith("remote-"):
         return "<td>—</td>"
     status = str(row.get("plugin_status") or "unreported")
     label = _PLUGIN_LABELS.get(status, status)
@@ -6838,7 +6958,7 @@ def _plugin_cell(row: dict) -> str:
 
 def plugin_fleet_summary(rows: list[dict]) -> dict:
     """How many enabled hosts run the hub's plugin. Drives the banner, not a browser flag."""
-    enabled = [row for row in rows if row.get("status") == "启用"]
+    enabled = [row for row in rows if row.get("status") == "启用" and not str(row.get("id")).startswith("remote-")]
     behind = [row for row in enabled if (row.get("plugin_status") or "unreported") != "current"]
     devices = sorted({str(row.get("device_base") or row.get("device_name") or "") for row in behind} - {""})
     return {"enabled": len(enabled), "behind": len(behind), "devices": devices}
@@ -6932,6 +7052,23 @@ def _status_cell(value: str, detail: str = "") -> str:
     return f"<td>{_tip(text, detail)}</td>"
 
 
+def _host_channel(row: dict) -> tuple[str, str]:
+    raw = str(row.get("connection_channel") or "").strip()
+    if raw not in {"cloud", "local"}:
+        raw = "cloud" if str(row.get("id") or "").startswith("remote-") else "local"
+    return raw, ("云中继" if raw == "cloud" else "本地中继")
+
+
+def _host_auth_status(row: dict) -> tuple[bool, str]:
+    if "authorized" in row:
+        authorized = bool(row.get("authorized"))
+    elif row.get("auth_status") in {"已授权", "未授权"}:
+        authorized = row.get("auth_status") == "已授权"
+    else:
+        authorized = row.get("status") == "启用"
+    return authorized, ("已授权" if authorized else "未授权")
+
+
 def _host_label(row: dict) -> str:
     who = str(row.get("agent_name") or "").strip()
     if not who:
@@ -6982,6 +7119,8 @@ def _host_operation(row: dict) -> str:
             confirm="确认停止授权",
             quiet=True,
         )
+        if agent_id.startswith("remote-"):
+            import_btn = ""
         return f"<span class='host-actions'>{import_btn}{disable_btn}</span>"
     if status == "待领取":
         return f"<span class='host-actions'><span class='muted'>等待领取</span>{_reject_button(row)}</span>"
@@ -7318,6 +7457,82 @@ def skills_page(rows: list[dict], *, sort: str = "", order: str = "", q: str = "
     return page("共享技能", "skills", bar + table + _SKILL_BAR_JS)
 
 
+_REMOTE_MCP = r"""
+<section class="panel settings-form plate" id="remote-mcp">
+<header class="setting-head"><h2>远程 MCP</h2></header>
+<div class="setting-row">
+<p class="note">仅配对自己信任的服务器。转交服务能看到请求和返回的记忆。每台电脑、每个云端智能体分别签发，停用和恢复请在宿主列表操作。</p>
+<form class="filters">
+<label>云端入口<input name="endpoint" type="url" placeholder="https://域名/mcp" autocomplete="off" required></label>
+<button type="submit">配对</button><button type="button" class="quiet" data-toggle hidden></button>
+</form>
+<p class="note" role="status"></p>
+<div hidden data-paired>
+<label>云端只需配置此公钥 <input readonly data-public size="65"></label>
+<form class="filters">
+<label>客户端名称<input name="label" maxlength="64" required></label><button type="submit">签发独立凭证</button>
+</form>
+<div hidden data-once>
+<p>仅显示这一次。把地址和两个请求头填入客户端的安全配置，不要发到聊天中。</p>
+<textarea readonly rows="4" autocomplete="off" spellcheck="false"></textarea>
+<button type="button" class="quiet" data-clear>已保存，清除显示并刷新列表</button>
+</div></div></div></section>
+<script>
+(() => {
+  const panel = document.querySelector("#remote-mcp");
+  const [pair, issue] = panel.querySelectorAll("form");
+  const state = panel.querySelector('[role="status"]'), toggle = panel.querySelector("[data-toggle]");
+  const once = panel.querySelector("[data-once]"), output = once.querySelector("textarea");
+  const clear = () => { output.value = ""; once.hidden = true; };
+  window.addEventListener("pagehide", clear);
+  panel.querySelector("[data-clear]").onclick = () => { clear(); location.reload(); };
+  const hex = bytes => Array.from(bytes, v => v.toString(16).padStart(2,"0")).join("");
+  const showState = (kind, text) => { state.dataset.state = kind; state.textContent = text; };
+  async function run(action) {
+    clear();
+    if (location.protocol !== "https:") { showState("warning", "请通过 HTTPS 管理入口操作。"); return; }
+    const data = {action}, buttons = panel.querySelectorAll("button");
+    buttons.forEach(b => b.disabled = true);
+    try {
+      let token;
+      if (action === "pair") data.url = pair.elements.endpoint.value;
+      if (action === "issue") {
+        data.label = issue.elements.label.value;
+        token = "rm_remote_" + hex(crypto.getRandomValues(new Uint8Array(32)));
+        data.digest = hex(new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(token))));
+      }
+      const r = await fetch("/admin/api/remote-mcp", {method:"POST", redirect:"error",
+        headers:{"Content-Type":"application/json"}, body:JSON.stringify(data)});
+      const value = await r.json();
+      if (!r.ok) { showState("error", value.error || "操作失败"); return; }
+      if (value.enabled) showState("success", "已启用，等待云端接受公钥或客户端验证。");
+      else showState("warning", "远程连接已关闭。");
+      pair.elements.endpoint.value = value.url;
+      pair.elements.endpoint.readOnly = pair.querySelector("button").hidden = value.enabled;
+      toggle.hidden = !value.public;
+      toggle.textContent = value.enabled ? "停用连接" : "恢复连接";
+      toggle.onclick = () => {
+        if (!value.enabled || confirm("停用所有客户端的远程连接？")) run(value.enabled ? "disable" : "enable");
+      };
+      panel.querySelector("[data-paired]").hidden = !value.enabled;
+      panel.querySelector("[data-public]").value = value.public;
+      if (token) {
+        output.value = value.url + "\nAuthorization: Bearer " + token + "\nX-Rogmem-Device: " + value.device;
+        once.hidden = false;
+      }
+    } catch { showState("error", "操作失败，请检查网络并重新登录。"); }
+    finally { buttons.forEach(b => b.disabled = false); }
+  }
+  run("status");
+  pair.onsubmit = e => {
+    e.preventDefault();
+    if (toggle.hidden || confirm("重新配对将更换公钥，旧客户端需要重新签发。继续？")) run("pair");
+  };
+  issue.onsubmit = e => { e.preventDefault(); run("issue"); };
+})();
+</script>"""
+
+
 def hosts_page(rows: list[dict], fleet: dict | None = None, filters: dict | None = None) -> str:
     fleet = fleet or {"rows": [], "facets": {"devices": [], "agents": []}, "viewer_known": False}
     filters = filters or {}
@@ -7379,9 +7594,13 @@ def hosts_page(rows: list[dict], fleet: dict | None = None, filters: dict | None
         reconciled = row.get("reconciled")
         confirmed_attr = "" if confirmed is None else esc(int(confirmed))
         reconciled_attr = "" if reconciled is None else esc(int(reconciled))
+        channel_code, channel_label = _host_channel(row)
+        authorized, auth_label = _host_auth_status(row)
         fleet_rows.append(
-            "<tr data-device-id='{id}' data-device-name='{name}' data-program='{program}' data-imported='{imported}' data-confirmed='{confirmed}' data-refused='{refused}' data-reconciled='{reconciled}' data-local='{local}' data-plugin='{plugin_status}'>"
+            "<tr data-device-id='{id}' data-device-name='{name}' data-program='{program}' data-imported='{imported}' data-confirmed='{confirmed}' data-refused='{refused}' data-reconciled='{reconciled}' data-local='{local}' data-plugin='{plugin_status}' data-channel='{channel_code}' data-authorized='{authorized_flag}'>"
             "<td class='agent-name' data-base='{agent}'>{agent}{mark}</td>"
+            "<td class='host-channel'>{channel_label}</td>"
+            "<td class='host-auth'>{auth_label}</td>"
             "{access}<td>{connected}</td><td>{active}</td>"
             "<td>{sessions}</td><td>{calls}</td>{plugin}{progress}<td class='ops'>{op}</td></tr>".format(
                 plugin_status=esc(row.get("plugin_status") or ""),
@@ -7394,6 +7613,10 @@ def hosts_page(rows: list[dict], fleet: dict | None = None, filters: dict | None
                 refused=refused,
                 reconciled=reconciled_attr,
                 local="1" if row.get("local") else "0",
+                channel_code=esc(channel_code),
+                authorized_flag="1" if authorized else "0",
+                channel_label=esc(channel_label),
+                auth_label=esc(auth_label),
                 mark=mark,
                 agent=agent,
                 access=_status_cell(str(access), detail),
@@ -7416,8 +7639,10 @@ def hosts_page(rows: list[dict], fleet: dict | None = None, filters: dict | None
             imported = imported_by_program.get(program, int(report.get("imported") or 0))
             op = _scan_buttons(report) or "—"
             fleet_rows.append(
-                f"<tr data-program='{esc(program)}' data-imported='{imported}' data-scan='1'>"
+                f"<tr data-program='{esc(program)}' data-imported='{imported}' data-scan='1' data-channel='local' data-authorized='0'>"
                 f"<td class='agent-name' data-base='{esc(program)}'>{esc(program)}</td>"
+                "<td class='host-channel'>本地中继</td>"
+                "<td class='host-auth'>未授权</td>"
                 f"{_status_cell(str(report.get('access') or '—'), detail)}"
                 "<td>—</td>"
                 "<td>—</td><td>—</td><td>—</td><td>—</td>"
@@ -10862,7 +11087,7 @@ def _password_peek(name: str) -> str:
 
 
 def basic_page(cfg: dict) -> str:
-    from rogmem.engine import GRAPH_AUTO_LABELS_DEFAULT, INITIAL_ADMIN_PASSWORD, TURN_WAIT_DEFAULT
+    from rogmem.engine import GRAPH_AUTO_LABELS_DEFAULT, INITIAL_ADMIN_PASSWORD, TURN_WAIT_DEFAULT, show_initial_admin_password
 
     path = str(cfg.get("store_path") or "").strip() or "—"
     # 设置行缺这项时，复选框要跟引擎的默认值一致，而不是掉回关。
@@ -10874,27 +11099,29 @@ def basic_page(cfg: dict) -> str:
     peek_current = _password_peek("当前密码")
     peek_new = _password_peek("新密码")
     peek_again = _password_peek("确认新密码")
+    initial_password_hint = f'<p class="initial-password">初始密码：{esc(INITIAL_ADMIN_PASSWORD)}</p>' if show_initial_admin_password() else ""
     login_settings = f"""<section class="panel plate" id="login-password">
 <header class="setting-head"><h2>登录密码设置</h2></header>
-<form id="login-password-form" onsubmit="event.preventDefault(); post('/admin/api/password', {{current:this.current_password.value, password:this.new_password.value, confirm:this.confirm_password.value}})">
+<form id="login-password-form" method="post" action="/admin/api/password" onsubmit="event.preventDefault(); preparePasswordChange(this); post('/admin/api/password', {{current:this.current_password.value, password:this.new_password.value, confirm:this.confirm_password.value}})">
+<input id="change-password-username" name="username" type="text" autocomplete="username" value="admin" readonly tabindex="-1" aria-hidden="true" style="position:absolute !important;width:1px !important;height:1px !important;min-width:0 !important;min-height:0 !important;margin:0 !important;padding:0 !important;border:0 !important;overflow:hidden;clip-path:inset(50%);white-space:nowrap;pointer-events:none;">
 <div class="setting-row login-password-block">
 <div class="login-password-grid">
 <p class="setting-name">当前密码</p>
 <div class="password-stack">
 <label class="password-field">
-<input name="current_password" type="password" autocomplete="current-password" aria-label="当前密码">
+<input id="current-password" name="current_password" type="password" autocomplete="current-password" aria-label="当前密码">
 {peek_current}
 </label>
-<p class="initial-password">初始密码: {esc(INITIAL_ADMIN_PASSWORD)}</p>
+{initial_password_hint}
 </div>
 <p class="setting-name">新密码</p>
 <label class="password-field">
-<input name="new_password" type="password" autocomplete="new-password" aria-label="新密码" aria-describedby="password-gap">
+<input id="new-password" name="new_password" type="password" autocomplete="new-password" aria-label="新密码" aria-describedby="password-gap">
 {peek_new}
 </label>
 <p class="setting-name">确认新密码</p>
 <label class="password-field">
-<input name="confirm_password" type="password" autocomplete="new-password" aria-label="确认新密码" aria-describedby="password-gap">
+<input id="confirm-password" name="confirm_password" type="password" autocomplete="new-password" aria-label="确认新密码" aria-describedby="password-gap">
 {peek_again}
 </label>
 <p id="password-gap" class="initial-password" aria-live="polite"></p>
@@ -10910,6 +11137,16 @@ def basic_page(cfg: dict) -> str:
 (function () {{
   var form = document.getElementById("login-password-form");
   if (!form) return;
+  window.preparePasswordChange = function (target) {{
+    Array.prototype.forEach.call(target.querySelectorAll(".password-field input"), function (input) {{
+      input.type = "password";
+    }});
+    Array.prototype.forEach.call(target.querySelectorAll(".peek"), function (peek) {{
+      peek.setAttribute("aria-pressed", "false");
+      peek.setAttribute("aria-label", peek.getAttribute("data-show"));
+    }});
+    target.querySelector("input[name=username]").value = "admin";
+  }};
   var button = form.querySelector("button[type=submit]");
   function gaps(value) {{
     var missing = [];
@@ -11029,6 +11266,7 @@ def basic_page(cfg: dict) -> str:
 {mount}
 {collect}
 {store}
+{_REMOTE_MCP}
 </div>
 {_SETTINGS_DIRTY}"""
     return _section_page("basic", "基础设置", inner)
@@ -11303,6 +11541,8 @@ def _about_line_html(release: dict) -> str:
     last_fail = str(release.get("last_fail_at") or "")
     last_success = str(release.get("last_success_at") or release.get("checked_at") or "")
     last_success_tag = str(release.get("last_success_tag") or release.get("latest") or "")
+    repository = str(release.get("repository") or "")
+    cached_only = release.get("cached_only")
 
     def _code_span(prefix: str, tag: str) -> str:
         return f"{esc(prefix)}<code>{esc(tag)}</code>"
@@ -11324,11 +11564,25 @@ def _about_line_html(release: dict) -> str:
     if freshness == "fresh" and relation_text:
         state_kind = " due" if relation_text == "有新版本" else ""
         state = f"<span class='about-state{state_kind}'>{esc(relation_text)}</span>"
+    elif freshness == "snapshot" and release.get("snapshot_relation"):
+        state = f"<span class='about-state'>核对时：{esc(release['snapshot_relation'])}</span>"
+    action = "重新读取快照" if cached_only else "检查更新"
     refresh = (
         "<button type='button' class='quiet' data-release-refresh "
-        "onclick=\"refreshRelease(event)\">检查更新</button>"
+        f"onclick=\"refreshRelease(event)\">{action}</button>"
     )
     hint_parts = []
+    if cached_only:
+        hint_parts.append(
+            f"<span class='about-hint about-muted'>{esc(repository)} · 发布机快照，非实时。"
+            "重新核对请在已授权的发布机运行 announce.py --sync-only。</span>"
+        )
+    elif repository:
+        hint_parts.append(f"<span class='about-hint about-muted'>GitHub · {esc(repository)}</span>")
+    elif release.get("custom_manifest"):
+        host = release.get("source_url")
+        label = f"自定义清单 · {esc(host)}" if host else "自定义清单"
+        primary = f"<span class='about-hint'>{label}（非 GitHub 直查）</span>" + primary
     if freshness == "stale" and fail_detail:
         if last_fail:
             hint_parts.append(
@@ -11344,15 +11598,24 @@ def _about_line_html(release: dict) -> str:
                 f"<time data-utc=\"{esc(last_success)}\">{esc(last_success)}</time>"
                 "</span>"
             )
-    elif freshness == "fresh" and last_success:
+    elif freshness in ("fresh", "snapshot") and last_success:
         hint_parts.append(
             "<span class='about-hint about-muted'>核对于 "
             f"<time data-utc=\"{esc(last_success)}\">{esc(last_success)}</time>"
             "</span>"
         )
-    elif kind == "config_missing":
+    elif last_fail:
         hint_parts.append(
-            "<span class='about-hint about-muted'>在基础设置里填入发布核对源 URL 以开启核对。</span>"
+            "<span class='about-hint about-muted'>上次失败 "
+            f"<time data-utc=\"{esc(last_fail)}\">{esc(last_fail)}</time></span>"
+        )
+    snapshot = release.get("publisher_snapshot")
+    if snapshot:
+        when = snapshot["last_success_at"] or snapshot["last_fail_at"]
+        hint_parts.append(
+            f"<span class='about-hint about-muted'>{esc(snapshot['repository'])} · 发布机快照："
+            f"{esc(snapshot['display'])} <time data-utc=\"{esc(when)}\">{esc(when)}</time>"
+            f" {esc(snapshot['fail_detail'])}</span>"
         )
     hint = "".join(hint_parts)
     return (
@@ -11377,16 +11640,22 @@ window.refreshRelease = async function(event){
       method:'POST', headers:{'Content-Type':'application/json'}, body:'{}'
     });
     if (resp.status === 401) { location = '/admin/login'; return; }
+    if (!resp.ok) throw new Error();
     var data = await resp.json();
-    if (data && data.html) {
-      var line = document.querySelector('.about-line');
-      if (line) {
-        line.innerHTML = data.html;
-        if (typeof window.formatShanghaiTimes === 'function') {
-          window.formatShanghaiTimes(line);
-        }
+    if (!data || !data.html) throw new Error();
+    var line = document.querySelector('.about-line');
+    if (line) {
+      line.innerHTML = data.html;
+      if (data.inflight || data.cooled) {
+        line.append(document.createTextNode(data.inflight ? '正在核对，请稍后刷新' : '刚刚核对过，稍后再试'));
+      }
+      if (typeof window.formatShanghaiTimes === 'function') {
+        window.formatShanghaiTimes(line);
       }
     }
+  } catch (_) {
+    var line = document.querySelector('.about-line');
+    if (line && btn) line.replaceChildren('读取核对结果失败，请重试。', btn);
   } finally {
     btn = document.querySelector('[data-release-refresh]');
     if (btn) btn.disabled = false;

@@ -6,10 +6,8 @@ WORKDIR /app
 COPY requirements.txt .
 RUN python -m venv /opt/venv \
     && /opt/venv/bin/pip install --no-cache-dir -r requirements.txt
-# HF_ENDPOINT 是构建参数，默认镜像站。构建机必须能下载 BAAI/bge-small-zh-v1.5。
-ARG HF_ENDPOINT=https://hf-mirror.com
 ENV PATH="/opt/venv/bin:$PATH" \
-    HF_ENDPOINT=${HF_ENDPOINT} \
+    HF_ENDPOINT=https://hf-mirror.com \
     FASTEMBED_CACHE_PATH=/opt/fastembed \
     ROGMEM_EMBED_BAKED=/opt/fastembed
 RUN mkdir -p /opt/fastembed \
@@ -29,6 +27,9 @@ COPY installer ./installer
 COPY host ./host
 RUN python -c "from rogmem.host_client import bake_bundle; bake_bundle()" \
     && rm -rf installer host
+# Only the release Mac supplies a public verification key. It is not part of the host wheel.
+ARG DEV_RELEASE_PUBLIC_KEY=
+RUN python -c "import os; from rogmem.release_signature import install_public_key; install_public_key(os.environ.get('DEV_RELEASE_PUBLIC_KEY', ''))"
 ENV ROGMEM_DATA=/data ROGMEM_SCAN=/scan PORT=18080
 EXPOSE 18080
 CMD ["python", "-m", "rogmem"]

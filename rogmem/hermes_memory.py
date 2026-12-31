@@ -420,15 +420,38 @@ def _tool_text(payload: dict) -> str:
     return json.dumps(payload, ensure_ascii=False)
 
 
-def _post_json(url: str, payload: dict, headers: dict | None = None) -> dict:
+def _post_json(
+    url: str,
+    payload: dict,
+    headers: dict | None = None,
+    *,
+    collect_errors: list[Exception] | None = None,
+) -> dict:
+    """Post JSON and keep the best-effort contract used by history uploads.
+
+    Tool calls pass a per-call collector so they can distinguish transport
+    failures and authorization rejections from a normal JSON response.
+    """
     data = json.dumps(payload, ensure_ascii=False).encode()
     request = Request(url, data=data, headers={"Content-Type": "application/json", **(headers or {})}, method="POST")
     try:
         with urlopen(request, timeout=30) as resp:
             loaded = json.loads(resp.read().decode())
-    except Exception:
+    except Exception as exc:
+        if collect_errors is not None:
+            collect_errors.append(exc)
         return {"ok": False}
     return loaded if isinstance(loaded, dict) else {"ok": False}
+
+
+def _can_fallback(exc: Exception) -> bool:
+    """Fallback on transport failures and server errors, never on HTTP authorization rejections."""
+    from http.client import HTTPException
+    from urllib.error import HTTPError
+
+    if isinstance(exc, HTTPError):
+        return 500 <= exc.code <= 599
+    return isinstance(exc, (OSError, HTTPException, ValueError))
 
 
 def _config_text(home: Path) -> str:
@@ -436,6 +459,10 @@ def _config_text(home: Path) -> str:
     if not path.is_file():
         return ""
     return path.read_text(encoding="utf-8", errors="replace")
+
+
+_CLOUD_RELAY_BASE = "https://mcp.roglab.cn"
+_LOCAL_RELAY_BASE = "http://127.0.0.1:18780"
 
 
 def _endpoint(home: Path) -> tuple[str, str, str]:
@@ -460,6 +487,45 @@ def _endpoint(home: Path) -> tuple[str, str, str]:
     if url.endswith("/mcp"):
         url = url[: -len("/mcp")]
     return url, token, device
+
+
+def _fallback_base(home: Path, primary_base: str) -> str:
+    candidate = ""
+    lines = _config_text(home).splitlines()
+    start = next((i for i, line in enumerate(lines) if line.strip() == "rogmem:" and line.startswith(" ")), None)
+    if start is not None:
+        for line in lines[start + 1 :]:
+            if line and not line.startswith(" "):
+                break
+            stripped = line.strip()
+            if stripped.startswith("fallback_url:"):
+                candidate = stripped.split(":", 1)[1].strip().strip('"\'')
+                break
+    if not candidate:
+        try:
+            user_home = home.parent.parent if home.parent.name == "profiles" else home.parent
+            state = json.loads((user_home / ".rogmem" / "relay.json").read_text(encoding="utf-8"))
+            if isinstance(state, dict):
+                candidate = str(state.get("local_relay") or "").strip()
+        except (OSError, ValueError):
+            candidate = ""
+    if candidate.endswith("/mcp"):
+        candidate = candidate[: -len("/mcp")]
+    candidate = candidate.rstrip("/")
+    if not candidate and primary_base.rstrip("/").lower() == _CLOUD_RELAY_BASE:
+        candidate = _LOCAL_RELAY_BASE
+    if candidate and candidate == primary_base.rstrip("/"):
+        return ""
+    return candidate
+
+
+def _is_auth_error(exc: Exception) -> bool:
+    from urllib.error import HTTPError
+
+    if isinstance(exc, HTTPError) and exc.code in (401, 403):
+        return True
+    cause = getattr(exc, "__cause__", None)
+    return isinstance(cause, HTTPError) and cause.code in (401, 403)
 
 
 class RogmemMemoryProvider(MemoryProvider):
@@ -493,13 +559,14 @@ class RogmemMemoryProvider(MemoryProvider):
         return [
             {
                 "name": "core",
-                "description": "装入历史包。本会话已经装过就不要再调，除非 before 是上次的续读位置。",
+                "description": "装入历史包。本会话已经装过就不要再调，除非 before 是上次的续读位置。最近摘录按会话归组。exclude_session 填当前会话标识时，最近摘录不含该会话。",
                 "parameters": {
                     "type": "object",
                     "properties": {
                         "project": {"type": "string"},
                         "before": {"type": "string"},
                         "budget": {"type": "integer"},
+                        "exclude_session": {"type": "string"},
                     },
                 },
             },
@@ -596,6 +663,9 @@ class RogmemMemoryProvider(MemoryProvider):
                 arguments["before"] = before
             if args.get("budget"):
                 arguments["budget"] = int(args["budget"])
+            exclude_session = str(args.get("exclude_session") or "").strip()
+            if exclude_session:
+                arguments["exclude_session"] = exclude_session
             return _tool_text(self._call_tool("core", arguments))
         return json.dumps({"ok": False, "error": "unknown_tool"}, ensure_ascii=False)
 
@@ -609,6 +679,8 @@ class RogmemMemoryProvider(MemoryProvider):
         url, _token, _device = self._hub()
         if not url:
             return {"ok": False}
+        if url.rstrip("/").lower() == _CLOUD_RELAY_BASE:
+            url = _fallback_base(self._home, url) or _LOCAL_RELAY_BASE
         return _post_json(f"{url}/admin/api/history", {"program": "Hermes", "turns": turns})
 
     def _call_tool(self, name: str, arguments: dict) -> dict:
@@ -624,13 +696,68 @@ class RogmemMemoryProvider(MemoryProvider):
         plugin = _plugin_version()
         if plugin:
             headers["X-Rogmem-Plugin"] = plugin
-        return _post_json(
-            f"{url}/mcp",
-            {
-                "jsonrpc": "2.0",
-                "id": 1,
-                "method": "tools/call",
-                "params": {"name": name, "arguments": arguments},
-            },
-            headers,
-        )
+        payload = {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {"name": name, "arguments": arguments},
+        }
+        primary_errors: list[Exception] = []
+        auth_rejected = False
+        try:
+            body = _post_json(f"{url}/mcp", payload, headers, collect_errors=primary_errors)
+            if primary_errors:
+                raise primary_errors[0]
+        except Exception as exc:
+            collected = bool(primary_errors) and primary_errors[0] is exc
+            auth_rejected = _is_auth_error(exc)
+            retry = _can_fallback(exc) if collected else not _is_auth_error(exc)
+            fallback = _fallback_base(self._home, url) if retry else ""
+            body = None
+            if fallback:
+                fallback_errors: list[Exception] = []
+                try:
+                    body = _post_json(f"{fallback}/mcp", payload, headers, collect_errors=fallback_errors)
+                    if collected and fallback_errors:
+                        body = None
+                except Exception:
+                    body = None
+            if body is None:
+                try:
+                    from rogmem.host_incidents import classify_error, record_incident
+
+                    cat, code = classify_error(exc)
+                    record_incident(
+                        self._home,
+                        host_name="Hermes",
+                        error_category=cat,
+                        error_code=code,
+                        device_id=device,
+                        plugin_version=plugin,
+                        target_url=f"{url}/mcp",
+                        detail=f"tool={name}: {exc}",
+                    )
+                except Exception:
+                    pass
+                if not collected:
+                    raise
+                body = {"ok": False}
+        finally:
+            from urllib.error import HTTPError
+
+            for error in primary_errors:
+                if isinstance(error, HTTPError):
+                    error.close()
+        try:
+            from rogmem.host_incidents import blackbox_path, upload_pending
+
+            if not auth_rejected and blackbox_path(self._home).is_file():
+                incident_base = (
+                    (_fallback_base(self._home, url) or _LOCAL_RELAY_BASE)
+                    if url.rstrip("/").lower() == _CLOUD_RELAY_BASE
+                    else url
+                )
+                upload_pending(self._home, url=f"{incident_base}/mcp", token=token, device=device, timeout=1.5)
+        except Exception:
+            pass
+        return body
