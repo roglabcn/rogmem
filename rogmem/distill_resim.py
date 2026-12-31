@@ -55,7 +55,7 @@ LIVE_RESIM_NEXT_GATE = (
     "green. Offline replay of docs/sim-dual-resume-report.md remains the "
     "required green. Production Distiller _llm_integrate uses approved "
     "integrate v1.4 when a valid user payload can be assembled. Do not claim "
-    "zero-thick; leftover blobs still need wipe_thick_blobs.sql."
+    "zero-thick; leftover blobs are ignored by thin reads."
 )
 
 # Dual-resume sim identity (report, not prompt text).
@@ -80,7 +80,7 @@ OWNER_ALIASES = _IDENTITY.get("aliases", "韩立, Han Li, 韩天尊")
 OWNER_ORG = _IDENTITY.get("org", "黄枫谷")
 OWNER_ORG_EN = _IDENTITY.get("org_en", "Huangfeng Valley")
 EN_FILENAME = _IDENTITY.get("en_filename", "Han Paopao (1).docx")
-CN_FILENAME = _IDENTITY.get("cn_filename", "中文简历2026.pdf")
+CN_FILENAME = _IDENTITY.get("cn_filename", "示例简历.pdf")
 
 LIVE_RESIM_TIMEOUT_SEC = 180
 # M3.1 的输出上限。思考也算在里面，不能再人为收成一万多。真机实测有效上限是 262144。
@@ -159,23 +159,25 @@ def _section_after(text: str, heading_prefix: str, stop_prefixes: tuple[str, ...
 
 
 def approved_draft_prompts() -> tuple[str, str]:
-    """Read Draft v5.3 system + user template as-is from the approved markdown."""
+    """Runtime draft system is prompts.py. The archive user template stays for fill helpers."""
+    from rogmem.prompts import DISTILL_SYSTEM
+
     text = DRAFT_PROMPT_PATH.read_text(encoding="utf-8")
-    system = _section_after(text, "## A) System prompt", ("## B)", "## C)"))
     user = _section_after(text, "## B) User prompt", ("程序注入：", "## C)"))
-    return system, user
+    return DISTILL_SYSTEM, user
 
 
 def approved_integrate_prompts() -> tuple[str, str]:
-    """Read integrate v1.4 system + user template as-is from the approved markdown."""
+    """Runtime integrate system is prompts.py. The archive user template stays for fill helpers."""
+    from rogmem.prompts import INTEGRATE_PAGE_SYSTEM
+
     text = INTEGRATE_PROMPT_PATH.read_text(encoding="utf-8")
-    system = _section_after(text, "## System prompt", ("## User prompt",))
     user = _section_after(
         text,
         "## User prompt",
         ("程序注入：", "#### 注入分级", "## 输出 JSON schema"),
     )
-    return system, user
+    return INTEGRATE_PAGE_SYSTEM, user
 
 
 def _fill_template(template: str, **values: str) -> str:
@@ -796,7 +798,7 @@ def run_live_resim(*, complete: CompleteFn | None = None) -> dict[str, Any]:
 
     Flip-switch hard card, not CI. Inject ``complete`` in tests so CI never
     needs MiniMax. Production live uses ``engine._complete_chat`` + the
-    same env target pattern as ``tests/live_check.py`` / ``llm_target``.
+    same env target pattern as ``llm_target``.
     """
     if complete is None and os.environ.get("ROGMEM_LIVE_LLM") != "1":
         return {

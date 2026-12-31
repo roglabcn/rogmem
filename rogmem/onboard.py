@@ -59,7 +59,7 @@ def onboard_prompt(secret: str) -> str:
         "不要做安装包，不要在这台电脑另存一份记忆。先确认 Python 是 3.12 或更高。极空间远程访问要开着，rogmem 听 18080。\n\n"
         "使用 python -m rogmem 子命令完成本机接入，不要再当独立安装器跑。\n"
         + host_client_instruction()
-        + f"python -m rogmem hosts scan --dry-run。配置地址写 {DOOR}/mcp。\n\n"
+        + f"python -m rogmem hosts scan --dry-run。默认连接云中继 https://mcp.roglab.cn/mcp，保留本地中继 {DOOR}/mcp 兜底。\n\n"
         "扫描 Cursor、Trae、Hermes、Codex、WorkBuddy、CodeBuddy、DSH。把已经安装的列出来，让用户挑选要接入的。\n"
         "用户点了其中几个，hosts connect 就用重复的 --program 只接这几个。用户没有挑选，就不要传 --program，接入全部已发现且受支持的宿主。\n"
         "只处理配置里还没有 rm_ 钥匙的程序。把上面这段接入票据原样用 --ticket 传给 "
@@ -85,8 +85,10 @@ def host_update_prompt() -> str:
     """Update this computer's rogmem plugin. Not a new admission: no ticket, no key."""
     return (
         "请把本机的 rogmem 插件更新到中枢的最新版本。插件包括：宿主钩子、全局规则、Hermes 记忆插件、DSH 插件、本机客户端和本机门口。\n"
-        "这不是重新接入。不要新领钥匙，不要改已有钥匙或配置，不要动记忆数据，不要改端口或卷。\n\n"
+        "这不是重新接入。不要新领钥匙，不要换宿主身份或已有钥匙，不要动记忆数据，不要改端口或卷。更新后默认走云中继 https://mcp.roglab.cn/mcp，保留本地中继兜底。\n\n"
         f"本机门口 {DOOR} 已经记住这份中枢的身份 {HUB_MARK}。\n"
+        "发版机只按本次发版工作树的生产技能执行 python -m rogmem plugin update --plugin-only，失败就停。"
+        "以下普通更新也会同步技能；发版机或要求不同步时不要执行以下步骤。\n"
         "1. 能运行 python -m rogmem 时，直接运行 python -m rogmem plugin update。它从本机门口取插件、装好、重写本机所有宿主，"
         "再把每个宿主登记的钩子原样执行一遍，并重启本机门口。\n"
         f"2. 运行不了时（太旧的客户端没有 plugin 子命令），先从 {DOOR}/host-bootstrap 下载安装器，用当前 Python 运行它刷新客户端，"

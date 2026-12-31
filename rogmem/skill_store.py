@@ -8,9 +8,12 @@ person to pick a side.
 
 from __future__ import annotations
 
+from collections import OrderedDict
 import json
+import os
 import re
 import sqlite3
+import threading
 from datetime import datetime, timedelta, timezone
 
 from rogmem.device_identity import display_device_name
@@ -21,7 +24,105 @@ _USE_REV = re.compile(r"^[0-9a-f]{64}$")
 _LOCAL_HOST = frozenset({"本机", "localhost", "local"})
 
 
-def ensure(con: sqlite3.Connection) -> None:
+_ENSURE_LOCK = threading.Lock()
+_ENSURED_CONNS: OrderedDict[int, sqlite3.Connection] = OrderedDict()
+_ENSURED_DB_FILES: OrderedDict[tuple[str, int, int], bool] = OrderedDict()
+_MAX_ENSURED_CONNS = 64
+_MAX_ENSURED_DB_FILES = 128
+
+
+def reset_ensure_cache() -> None:
+    with _ENSURE_LOCK:
+        _ENSURED_CONNS.clear()
+        _ENSURED_DB_FILES.clear()
+
+
+def _db_file_key(con: sqlite3.Connection) -> tuple[str, int, int] | None:
+    try:
+        rows = con.execute("PRAGMA database_list").fetchall()
+    except sqlite3.Error:
+        return None
+    for row in rows:
+        name = row[1] if len(row) > 1 else ""
+        path = row[2] if len(row) > 2 else ""
+        if name == "main" and path:
+            try:
+                real = os.path.realpath(path)
+                st = os.stat(real)
+                return (real, st.st_dev, st.st_ino)
+            except OSError:
+                return None
+    return None
+
+
+def _remember_ensured(con: sqlite3.Connection, file_key: tuple[str, int, int] | None) -> None:
+    cid = id(con)
+    with _ENSURE_LOCK:
+        _ENSURED_CONNS[cid] = con
+        _ENSURED_CONNS.move_to_end(cid)
+        while len(_ENSURED_CONNS) > _MAX_ENSURED_CONNS:
+            _ENSURED_CONNS.popitem(last=False)
+        if file_key is not None:
+            _ENSURED_DB_FILES[file_key] = True
+            _ENSURED_DB_FILES.move_to_end(file_key)
+            while len(_ENSURED_DB_FILES) > _MAX_ENSURED_DB_FILES:
+                _ENSURED_DB_FILES.popitem(last=False)
+
+
+_REQUIRED_TABLES = frozenset({"skill_revisions", "skill_tips", "skill_uses"})
+_REQUIRED_INDEXES = frozenset(
+    {
+        "skill_revisions_skill",
+        "skill_uses_skill_time",
+        "skill_uses_skill_agent",
+        "skill_uses_skill_agent_time",
+    }
+)
+
+
+def _schema_ready(con: sqlite3.Connection) -> bool:
+    """Pure read-only check so cold read requests do not execute DDL on ready databases."""
+    rows = con.execute(
+        """SELECT type, name FROM sqlite_master
+           WHERE type IN ('table', 'index')
+             AND name IN (
+               'skill_revisions', 'skill_tips', 'skill_uses',
+               'skill_revisions_skill', 'skill_uses_skill_time',
+               'skill_uses_skill_agent', 'skill_uses_skill_agent_time'
+             )"""
+    ).fetchall()
+    tables = {row[1] for row in rows if row[0] == "table"}
+    indexes = {row[1] for row in rows if row[0] == "index"}
+    if not (_REQUIRED_TABLES <= tables and _REQUIRED_INDEXES <= indexes):
+        return False
+    cols = {str(row[1]) for row in con.execute("PRAGMA table_info(skill_tips)")}
+    return "enabled" in cols
+
+
+def ensure(con: sqlite3.Connection, *, force: bool = False) -> None:
+    if not force:
+        cid = id(con)
+        with _ENSURE_LOCK:
+            cached = _ENSURED_CONNS.get(cid)
+            if cached is con:
+                _ENSURED_CONNS.move_to_end(cid)
+                return
+        file_key = _db_file_key(con)
+        if file_key is not None:
+            with _ENSURE_LOCK:
+                known = file_key in _ENSURED_DB_FILES
+            if known:
+                has_table = con.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='skill_uses'"
+                ).fetchone()
+                if has_table is not None:
+                    _remember_ensured(con, file_key)
+                    return
+        if _schema_ready(con):
+            _remember_ensured(con, file_key)
+            return
+    else:
+        file_key = _db_file_key(con)
     con.execute(
         """CREATE TABLE IF NOT EXISTS skill_revisions (
             rev TEXT PRIMARY KEY,
@@ -59,9 +160,13 @@ def ensure(con: sqlite3.Connection) -> None:
     )
     con.execute("CREATE INDEX IF NOT EXISTS skill_uses_skill_time ON skill_uses(skill_id, called_at)")
     con.execute("CREATE INDEX IF NOT EXISTS skill_uses_skill_agent ON skill_uses(skill_id, agent_id)")
+    con.execute(
+        "CREATE INDEX IF NOT EXISTS skill_uses_skill_agent_time ON skill_uses(skill_id, agent_id, called_at, id)"
+    )
     cols = {str(row[1]) for row in con.execute("PRAGMA table_info(skill_tips)")}
     if "enabled" not in cols:
         con.execute("ALTER TABLE skill_tips ADD COLUMN enabled INTEGER NOT NULL DEFAULT 1")
+    _remember_ensured(con, file_key)
 
 
 def _now() -> str:
@@ -345,19 +450,51 @@ def _later(new: dict, old: dict | None) -> bool:
 
 
 def usage_summary(con: sqlite3.Connection) -> dict[str, dict]:
-    """Counts and the latest call, read from the events. Names stay the ones written then."""
+    """Counts and the latest call, aggregated in SQL. Names stay the ones written then."""
     ensure(con)
-    grouped: dict[str, dict] = {}
     rows = con.execute(
-        """SELECT id, skill_id, agent_id, device_name, program, host_name, called_at
-           FROM skill_uses"""
+        """WITH host_counts AS (
+               SELECT
+                   skill_id,
+                   agent_id,
+                   COUNT(*) AS count,
+                   MAX(called_at) AS max_called_at
+               FROM skill_uses
+               GROUP BY skill_id, agent_id
+           ),
+           host_latest AS (
+               SELECT
+                   u.skill_id,
+                   u.agent_id,
+                   u.id,
+                   u.device_name,
+                   u.program,
+                   u.host_name,
+                   u.called_at,
+                   hc.count,
+                   ROW_NUMBER() OVER (
+                       PARTITION BY u.skill_id, u.agent_id
+                       ORDER BY u.called_at DESC, u.id DESC
+                   ) AS rn
+               FROM skill_uses u
+               JOIN host_counts hc
+                 ON hc.skill_id = u.skill_id
+                AND hc.agent_id = u.agent_id
+                AND u.called_at = hc.max_called_at
+           )
+           SELECT skill_id, agent_id, id, device_name, program, host_name, called_at, count
+           FROM host_latest
+           WHERE rn = 1
+           ORDER BY skill_id, count DESC, COALESCE(host_name, '') ASC"""
     ).fetchall()
+    grouped: dict[str, dict] = {}
     for row in rows:
         skill_id = str(row["skill_id"] or "")
         bucket = grouped.get(skill_id)
         if bucket is None:
-            bucket = {"total": 0, "hosts": {}, "latest": None}
+            bucket = {"total": 0, "hosts": [], "latest": None}
             grouped[skill_id] = bucket
+        count = int(row["count"] or 0)
         event = {
             "id": str(row["id"] or ""),
             "agent_id": str(row["agent_id"] or ""),
@@ -366,33 +503,29 @@ def usage_summary(con: sqlite3.Connection) -> dict[str, dict]:
             "host_name": str(row["host_name"] or ""),
             "called_at": str(row["called_at"] or ""),
         }
-        bucket["total"] += 1
+        bucket["total"] += count
         if _later(event, bucket["latest"]):
             bucket["latest"] = event
-        host = bucket["hosts"].get(event["agent_id"])
-        if host is None:
-            host = {**event, "count": 0}
-            bucket["hosts"][event["agent_id"]] = host
-        host["count"] += 1
-        if _later(event, host):
-            host["host_name"] = event["host_name"]
-            host["device_name"] = event["device_name"]
-            host["program"] = event["program"]
-            host["called_at"] = event["called_at"]
-            host["id"] = event["id"]
+        bucket["hosts"].append(
+            {
+                "agent_id": event["agent_id"],
+                "device_name": event["device_name"],
+                "program": event["program"],
+                "host_name": event["host_name"],
+                "called_at": event["called_at"],
+                "count": count,
+            }
+        )
     out: dict[str, dict] = {}
     for skill_id, bucket in grouped.items():
-        hosts = list(bucket["hosts"].values())
+        hosts = bucket["hosts"]
         hosts.sort(key=lambda item: (-int(item["count"]), str(item.get("host_name") or "")))
         latest = bucket["latest"]
         if isinstance(latest, dict):
             latest = {key: value for key, value in latest.items() if key != "id"}
         out[skill_id] = {
             "total": bucket["total"],
-            "hosts": [
-                {key: value for key, value in item.items() if key != "id"}
-                for item in hosts
-            ],
+            "hosts": hosts,
             "latest": latest,
         }
     return out

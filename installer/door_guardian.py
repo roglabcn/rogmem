@@ -6,8 +6,9 @@ door dies (host closed, crash) it re-launches it, re-discovers the hub entrance
 when the NAS tunnel port drifts, and recycles a wedged forwarder whose listener
 is alive but no longer answers /healthz.
 
-Plan A (12-03): the 极空间 remote-access tunnel lives as long as its BrowserWindow,
-so closing that window kills the tunnel. Hiding it (SW_HIDE) does NOT.
+The tunnel window is the user's. This loop does not hide or show it; the page
+button does. Closing that window still kills the tunnel, so the guardian never
+closes it either.
 
 High-level fix (12-03, after reflecting on Plan A):
   * LAYERING. A missing hub entrance is an EXTERNAL fault (the tunnel window was
@@ -18,9 +19,6 @@ High-level fix (12-03, after reflecting on Plan A):
     which the tunnel was being re-opened.
   * POLICY IS PURE. decide() / streak_after() have no side effects, so the
     layering is regression-testable instead of being inferred from a log.
-  * WINDOW CONTROL IS ONE-SHOT. We hide a newly appeared window ONCE and then
-    leave it alone. If the user or 极空间 shows it again, that is their decision;
-    re-hiding every 20s fought the client and broke Plan A's promise.
 """
 from __future__ import annotations
 
@@ -41,8 +39,6 @@ ENTRANCES = ROGMEM / "entrances.json"
 LOG = ROGMEM / "door_guardian.log"
 DOOR_LOG = ROGMEM / "door.log"
 LOCK = ROGMEM / "door_guardian.lock"
-KEEP_VISIBLE = ROGMEM / "keep_visible_windows.json"  # explicit whitelist (legacy Plan A tool)
-HIDDEN_WINDOWS = ROGMEM / "hidden_windows.json"      # handles this guardian already processed once
 
 DOOR_PORT = 18780
 SCAN_START, SCAN_END = 10000, 10050
@@ -291,109 +287,30 @@ def single_instance() -> bool:
         return False
 
 
-_WIN = None
+def piggyback_incidents(home: Path | None = None, *, timeout: float = 2.0, opener=None) -> int:
+    """Piggyback-upload any pending local black-box host incidents when hub is reachable."""
+    try:
+        from rogmem.host_incidents import piggyback_upload
+
+        return piggyback_upload(home or Path.home(), timeout=timeout, opener=opener)
+    except Exception:
+        return 0
 
 
-def _win():
-    """Lazily bind the handful of user32/kernel32 calls Plan A needs."""
-    global _WIN
-    if _WIN is None:
-        import ctypes
-        from ctypes import wintypes as wt
+def _record_hub_unreachable(home: Path | None = None, *, target_url: str = "", detail: str = "") -> None:
+    try:
+        from rogmem.host_incidents import record_incident
 
-        u32 = ctypes.windll.user32
-        k32 = ctypes.windll.kernel32
-        enum_proc = ctypes.WINFUNCTYPE(wt.BOOL, wt.HWND, wt.LPARAM)
-        u32.EnumWindows.argtypes = [enum_proc, wt.LPARAM]
-        u32.GetWindowTextLengthW.argtypes = [wt.HWND]
-        u32.GetWindowTextLengthW.restype = ctypes.c_int
-        u32.GetWindowTextW.argtypes = [wt.HWND, wt.LPWSTR, ctypes.c_int]
-        u32.GetWindowThreadProcessId.argtypes = [wt.HWND, ctypes.POINTER(wt.DWORD)]
-        u32.IsWindow.argtypes = [wt.HWND]
-        u32.IsWindowVisible.argtypes = [wt.HWND]
-        u32.ShowWindow.argtypes = [wt.HWND, ctypes.c_int]
-        k32.OpenProcess.argtypes = [wt.DWORD, wt.BOOL, wt.DWORD]
-        k32.OpenProcess.restype = wt.HANDLE
-        k32.QueryFullProcessImageNameW.argtypes = [wt.HANDLE, wt.DWORD, wt.LPWSTR, ctypes.POINTER(wt.DWORD)]
-        k32.CloseHandle.argtypes = [wt.HANDLE]
-        _WIN = (u32, k32, enum_proc, wt, ctypes)
-    return _WIN
-
-
-def channel_windows() -> list[int]:
-    """Handles of the 极空间 remote-access windows that own the tunnel."""
-    if os.name != "nt":
-        return []
-    u32, k32, enum_proc, wt, ctypes = _win()
-
-    def exe_path_of(hwnd) -> str:
-        pid = wt.DWORD()
-        u32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
-        handle = k32.OpenProcess(0x1000, False, pid.value)  # PROCESS_QUERY_LIMITED_INFORMATION
-        if not handle:
-            return ""
-        try:
-            buf = ctypes.create_unicode_buffer(520)
-            size = wt.DWORD(520)
-            k32.QueryFullProcessImageNameW(handle, 0, buf, ctypes.byref(size))
-            return buf.value
-        finally:
-            k32.CloseHandle(handle)
-
-    found: list[int] = []
-
-    def collect(hwnd, _lparam):
-        length = u32.GetWindowTextLengthW(hwnd)
-        if length:
-            buf = ctypes.create_unicode_buffer(length + 1)
-            u32.GetWindowTextW(hwnd, buf, length + 1)
-            title = buf.value
-            # Accept a renamed/rebranded 极空间 client: match the install path or
-            # the exe name, not one hard-coded Chinese filename.
-            exe = exe_path_of(hwnd).lower()
-            if ("rogmem" in title.lower() or "记忆星图" in title or "记忆中枢" in title) \
-                    and ("极空间" in exe or "zspace" in exe):
-                found.append(int(hwnd))
-        return True
-
-    u32.EnumWindows(enum_proc(collect), 0)
-    return found
-
-
-def read_keep_visible() -> set[int]:
-    """Explicit whitelist written by the desktop '显示' tool (legacy, still honored)."""
-    return read_hwnd_set(KEEP_VISIBLE)
-
-
-def hide_channel_windows() -> None:
-    """Hide a newly appeared tunnel window ONCE, then never touch it again.
-
-    SW_HIDE keeps the window (and therefore the tunnel) alive. Once we have
-    processed a handle, showing it again is the user's or 极空间's decision:
-    re-hiding every cycle fought the client and broke the Plan A promise. Only
-    a brand-new handle (remote access re-opened) is auto-hidden.
-    """
-    if os.name != "nt":
+        record_incident(
+            home or Path.home(),
+            host_name="door_guardian",
+            error_category="connection_failed",
+            error_code="HUB_UNREACHABLE",
+            target_url=target_url,
+            detail=detail,
+        )
+    except Exception:
         return
-    u32, *_ = _win()
-    wins = channel_windows()
-    hidden = read_hwnd_set(HIDDEN_WINDOWS)
-    keep = read_keep_visible()
-    alive_hidden = {h for h in hidden if u32.IsWindow(h)}
-    alive_keep = {h for h in keep if u32.IsWindow(h)}
-    changed = False
-    for hwnd in wins:
-        if hwnd in alive_hidden or hwnd in alive_keep:
-            continue
-        if u32.IsWindowVisible(hwnd):
-            u32.ShowWindow(hwnd, 0)  # SW_HIDE — window stays alive, tunnel stays up
-            log(f"hid ROGMEM channel window hwnd={hwnd}")
-        alive_hidden.add(hwnd)
-        changed = True
-    if changed or alive_hidden != hidden:
-        write_json_atomic(HIDDEN_WINDOWS, sorted(alive_hidden))
-    if alive_keep != keep:
-        write_json_atomic(KEEP_VISIBLE, sorted(alive_keep))
 
 
 def run() -> None:
@@ -401,15 +318,11 @@ def run() -> None:
     log(f"guardian start pid={os.getpid()} hub_known={bool(hub)}")
     unhealthy_streak = 0
     last_launch = 0.0
+    last_piggyback = 0.0
     last_state = ""
     wait_cycles = 0
     while True:
         try:
-            try:
-                hide_channel_windows()
-            except Exception as e:
-                log(f"hide window failed: {type(e).__name__}: {e}")
-
             state = door_state(hub)
             if state != last_state:
                 log(f"door state -> {state}")
@@ -433,6 +346,7 @@ def run() -> None:
                 wait_cycles += 1
                 if wait_cycles == 1 or wait_cycles % WAIT_LOG_EVERY == 0:
                     log(f"waiting for hub entrance (door {state}, {wait_cycles} cycles); door untouched")
+                    _record_hub_unreachable(target_url=current_origin(), detail=f"door={state} cycles={wait_cycles}")
             elif action == "swap":
                 log(f"entrance drift -> {origin}")
                 remember(origin)
@@ -461,6 +375,9 @@ def run() -> None:
                 wait_cycles = 0
             else:  # noop
                 wait_cycles = 0
+                if origin and (time.monotonic() - last_piggyback >= 60.0):
+                    piggyback_incidents()
+                    last_piggyback = time.monotonic()
         except Exception as e:
             log(f"loop error: {type(e).__name__}: {e}")
         time.sleep(CHECK_INTERVAL)

@@ -21,7 +21,35 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from deploy.build_compose import render as render_compose
-from scripts.public_tree import blocked_text
+
+# Same address/contact check as the private extract gate. The gate script is
+# not part of the public tree, so the check lives here.
+PRIVATE_NEEDLES_ENV = "ROGMEM_PRIVATE_NEEDLES"
+_DDNS_TLD = "z" + "connect.cn"
+_DDNS = re.compile(r"(?i)(?:[a-z0-9_-]+\.)+" + re.escape(_DDNS_TLD))
+_COOKIE_MARK = "Chrome Safe " + "Storage"
+
+
+def _private_needles() -> tuple[str, ...]:
+    raw = os.environ.get(PRIVATE_NEEDLES_ENV, "")
+    return tuple(item.strip() for item in raw.split(",") if item.strip())
+
+
+def blocked_text(text: str) -> list[str]:
+    found = []
+    needles = _private_needles()
+    for needle in ("host.abc." + _DDNS_TLD,) + needles:
+        if needle in text:
+            found.append("address")
+    lowered = text.lower()
+    for needle in needles:
+        if needle.lower() in lowered:
+            found.append("contact")
+    if _COOKIE_MARK in text:
+        found.append("cookie")
+    if _DDNS.search(text):
+        found.append("ddns")
+    return found
 
 IMAGE = "rogmem:local"
 PROJECT_ID = "rogmem"

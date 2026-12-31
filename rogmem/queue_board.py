@@ -430,6 +430,7 @@ def _install_queue_tally_triggers(con) -> None:
         "queue_tally_delete",
         "queue_tally_chars",
         "queue_tally_card_insert",
+        "queue_tally_card_delete",
     ):
         con.execute(f"DROP TRIGGER IF EXISTS {name}")
     con.execute(
@@ -534,6 +535,29 @@ def _install_queue_tally_triggers(con) -> None:
               );
             END"""
     )
+    con.execute(
+        f"""CREATE TRIGGER queue_tally_card_delete
+            AFTER DELETE ON source_cards
+            WHEN IFNULL(OLD.body_chars, 0) != 0
+            BEGIN
+              UPDATE queue_live_tally
+              SET chars = chars - IFNULL(OLD.body_chars, 0) * (
+                    SELECT COUNT(*) FROM queue
+                    WHERE source_id = OLD.id AND state != 'done' AND {live_row} = queue_live_tally.bucket
+                  )
+              WHERE bucket IN (
+                SELECT {live_row} FROM queue WHERE source_id = OLD.id AND state != 'done'
+              );
+              UPDATE queue_done_bucket
+              SET chars = chars - IFNULL(OLD.body_chars, 0) * (
+                    SELECT COUNT(*) FROM queue
+                    WHERE source_id = OLD.id AND state = 'done' AND {done_row} = queue_done_bucket.bucket
+                  )
+              WHERE bucket IN (
+                SELECT {done_row} FROM queue WHERE source_id = OLD.id AND state = 'done'
+              );
+            END"""
+    )
 
 
 def _rebuild_queue_tallies(con) -> None:
@@ -591,9 +615,15 @@ def install_done_seals(con) -> None:
            )"""
     )
     con.execute("CREATE INDEX IF NOT EXISTS queue_source ON queue(source_id)")
-    if not con.execute(
-        "SELECT 1 FROM sqlite_master WHERE type='trigger' AND name='queue_tally_insert'"
-    ).fetchone():
+    missing = (
+        not con.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='trigger' AND name='queue_tally_insert'"
+        ).fetchone()
+        or not con.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='trigger' AND name='queue_tally_card_delete'"
+        ).fetchone()
+    )
+    if missing:
         _install_queue_tally_triggers(con)
     if con.execute("SELECT ready FROM list_tally_meta WHERE name='queue'").fetchone():
         return

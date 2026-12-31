@@ -1698,14 +1698,14 @@ def hub_origin(url: str) -> str:
 
 def credentials(home: Path) -> tuple[str, str, str]:
     """The first enrolled host's door, key, and device. Empty when this computer has none."""
-    from rogmem.host_hook import _endpoint
+    from rogmem.host_hook import _endpoint, _local_hub_url
 
     for program in _PROGRAMS:
         try:
             url, token, device = _endpoint(home, program)
         except Exception:
             continue
-        origin = hub_origin(url)
+        origin = hub_origin(_local_hub_url(home, program, url)) if url else ""
         if origin and str(token).startswith("rm_"):
             return origin, token, device
     return "", "", ""

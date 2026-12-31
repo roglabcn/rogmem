@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
+
 from rogmem.pipeline_knobs import DEFAULTS as _KNOB_DEFAULTS
 
 import contextvars
@@ -407,14 +409,25 @@ class _VectorStore:
         self._dead = 0
         self._row_of = {int(ids[i]): i for i in range(count)}
 
-    def rebuild(self, pairs) -> None:
+    def rebuild(
+        self,
+        pairs,
+        *,
+        validated: bool = False,
+        yield_every: int = 0,
+        yield_seconds: float = 0.0,
+    ) -> None:
         """Replace the whole corpus from ``(chunk_id, vec)`` pairs. Ready once it has run."""
         main_ids: list[int] = []
         main_rows: list[list[float]] = []
         extra: dict[int, dict[int, list[float]]] = {}
         dim = 0
+        seen = 0
         for chunk_id, vec in pairs:
-            values = _float_vector(vec)
+            if validated and isinstance(vec, list):
+                values = vec
+            else:
+                values = _float_vector(vec)
             if not values:
                 continue
             width = len(values)
@@ -425,9 +438,23 @@ class _VectorStore:
                 main_rows.append(values)
             else:
                 extra.setdefault(width, {})[int(chunk_id)] = values
+            seen += 1
+            if yield_every > 0 and seen % yield_every == 0:
+                yield_to_foreground(yield_seconds if yield_seconds > 0.0 else 0.0)
+            elif seen % 250 == 0:
+                wait_for_foreground_idle()
         count = len(main_ids)
         ids = np.asarray(main_ids, dtype=np.int64) if count else np.zeros(0, dtype=np.int64)
-        rows = np.asarray(main_rows, dtype=np.float32) if count else np.zeros((0, max(dim, 1)), dtype=np.float32)
+        if count and yield_every > 0 and count > yield_every:
+            rows = np.empty((count, dim), dtype=np.float32)
+            for start in range(0, count, yield_every):
+                wait_for_foreground_idle()
+                end = min(start + yield_every, count)
+                rows[start:end] = np.asarray(main_rows[start:end], dtype=np.float32)
+                if end < count:
+                    yield_to_foreground(yield_seconds if yield_seconds > 0.0 else 0.0)
+        else:
+            rows = np.asarray(main_rows, dtype=np.float32) if count else np.zeros((0, max(dim, 1)), dtype=np.float32)
         live = np.ones(count, dtype=bool)
         with self._lock:
             self._ids, self._rows, self._live = ids, rows, live
@@ -492,7 +519,144 @@ _SCAN: Path | None = None
 _VECS = _VectorStore()
 _VEC_RELOAD = threading.Lock()
 _VEC_RELOAD_PENDING = False
-_VEC_READ_BATCH = 2000
+_VEC_READ_BATCH = 500
+_VEC_BATCH_YIELD_SECONDS = 0.015
+_RECONCILE_STAGGER_SECONDS = 120.0
+_RECONCILE_STAGGER_UNTIL = 0.0
+_RECONCILE_YIELD_EVERY = 20
+_RECONCILE_YIELD_SECONDS = 0.015
+_CRYSTAL_EMBED_BATCH = 16
+_BACKFILL_WRITE_BATCH = 50
+# Independent reconcile algorithm version. Bump ONLY when reconcile rules change so ordinary
+# code releases (which only bump product_version()) do not trigger a post-restart full-DB rescan.
+RECONCILE_LOGIC_VERSION = "1"
+_RECONCILE_DEFERRED_SINCE = 0.0
+_RECONCILE_MAX_DEFER_SECONDS = 60.0
+FOREGROUND_COOLDOWN_SECONDS = 1.5
+_IN_FOREGROUND: contextvars.ContextVar[bool] = contextvars.ContextVar("rogmem_in_foreground", default=False)
+
+
+class _ForegroundGate:
+    """Coordinate foreground HTTP requests and background heavy loops.
+
+    While any foreground HTTP request is in flight — and during a short post-request cooldown —
+    background workers pause at small, committed batch boundaries so they do not contend with
+    foreground reads for NAS I/O, SQLite WAL checkpoints, or the Python GIL.
+    """
+
+    def __init__(self) -> None:
+        self._cond = threading.Condition(threading.Lock())
+        self._active = 0
+        self._cooldown_until = 0.0
+
+    def enter(self) -> None:
+        with self._cond:
+            self._active += 1
+
+    def exit(self, cooldown: float | None = None) -> None:
+        cool = FOREGROUND_COOLDOWN_SECONDS if cooldown is None else max(0.0, float(cooldown))
+        with self._cond:
+            self._active = max(0, self._active - 1)
+            deadline = time.monotonic() + cool
+            if deadline > self._cooldown_until:
+                self._cooldown_until = deadline
+            if self._active == 0:
+                self._cond.notify_all()
+
+    def is_busy(self) -> bool:
+        with self._cond:
+            return self._active > 0 or time.monotonic() < self._cooldown_until
+
+    def snapshot(self) -> dict[str, object]:
+        with self._cond:
+            rem = max(0.0, self._cooldown_until - time.monotonic())
+            return {
+                "active": self._active,
+                "cooldown_remaining": round(rem, 4),
+                "busy": self._active > 0 or rem > 0.0,
+            }
+
+    def reset(self) -> None:
+        with self._cond:
+            self._active = 0
+            self._cooldown_until = 0.0
+            self._cond.notify_all()
+
+    def wait_idle(self, *, max_wait: float = 10.0, stop: threading.Event | None = None) -> float:
+        if _IN_FOREGROUND.get():
+            return 0.0
+        cap = max(0.0, float(max_wait))
+        started: float | None = None
+        with self._cond:
+            while True:
+                if stop is not None and stop.is_set():
+                    return 0.0 if started is None else max(0.0, time.monotonic() - started)
+                now = time.monotonic()
+                if self._active == 0 and now >= self._cooldown_until:
+                    return 0.0 if started is None else max(0.0, now - started)
+                if started is None:
+                    started = now
+                elapsed = now - started
+                remaining_cap = cap - elapsed
+                if remaining_cap <= 0.0:
+                    return elapsed
+                if self._active > 0:
+                    timeout = min(remaining_cap, 0.05) if stop is not None else remaining_cap
+                else:
+                    rem_cool = max(0.0, self._cooldown_until - now)
+                    timeout = min(remaining_cap, rem_cool, 0.05) if stop is not None else min(remaining_cap, rem_cool)
+                if timeout <= 0.0:
+                    return elapsed
+                self._cond.wait(timeout=timeout)
+
+
+_FG_GATE = _ForegroundGate()
+
+
+def foreground_enter() -> contextvars.Token:
+    token = _IN_FOREGROUND.set(True)
+    _FG_GATE.enter()
+    return token
+
+
+def foreground_exit(token: contextvars.Token | None = None, *, cooldown: float | None = None) -> None:
+    try:
+        _FG_GATE.exit(cooldown=cooldown)
+    finally:
+        if token is not None:
+            _IN_FOREGROUND.reset(token)
+
+
+def foreground_busy() -> bool:
+    return _FG_GATE.is_busy()
+
+
+def foreground_gate_snapshot() -> dict[str, object]:
+    return _FG_GATE.snapshot()
+
+
+def wait_for_foreground_idle(
+    max_wait: float = 10.0,
+    stop: threading.Event | None = None,
+) -> float:
+    return _FG_GATE.wait_idle(max_wait=max_wait, stop=stop)
+
+
+def yield_to_foreground(
+    min_pause: float = 0.0,
+    *,
+    max_wait: float = 10.0,
+    stop: threading.Event | None = None,
+) -> float:
+    waited = _FG_GATE.wait_idle(max_wait=max_wait, stop=stop)
+    rem = float(min_pause) - waited
+    if rem > 0.0:
+        if stop is None:
+            time.sleep(rem)
+        else:
+            stop.wait(rem)
+        return waited + rem
+    return waited
 _EMBED = "off"
 _HUB_PUBLIC = ""
 _PASSWORD_READY = False
@@ -633,7 +797,7 @@ def host_scan_reconciliation() -> dict[tuple[str, str], int]:
     return out
 
 
-def connect(data: Path, scan: Path) -> None:
+def connect(data: Path, scan: Path, *, defer_backfills: bool = False) -> None:
     global _DB, _DATA, _SCAN
     from rogmem.runtime_files import assert_runtime_files
 
@@ -705,6 +869,10 @@ def connect(data: Path, scan: Path) -> None:
            WHERE ended=0 AND kind!='提及'"""
     )
     con.execute("CREATE INDEX IF NOT EXISTS sources_ingested ON sources(ingested_at, id)")
+    con.execute(
+        """CREATE INDEX IF NOT EXISTS sources_session_seq ON sources(session_id, msg_seq)
+           WHERE IFNULL(session_id, '') != '' AND msg_seq IS NOT NULL"""
+    )
     con.execute("CREATE INDEX IF NOT EXISTS alerts_created ON alerts(created_at DESC, id DESC)")
     con.execute("CREATE INDEX IF NOT EXISTS decisions_created ON decisions(created_at DESC, id DESC)")
     run_columns = {row[1] for row in con.execute("PRAGMA table_info(run_log)")}
@@ -738,9 +906,19 @@ def connect(data: Path, scan: Path) -> None:
              pipeline TEXT NOT NULL DEFAULT '',
              status TEXT NOT NULL DEFAULT '',
              body_chars INTEGER NOT NULL DEFAULT 0,
-             body_preview TEXT NOT NULL DEFAULT ''
+             body_preview TEXT NOT NULL DEFAULT '',
+             coverage TEXT NOT NULL DEFAULT '',
+             last_error TEXT NOT NULL DEFAULT '',
+             redacted INTEGER NOT NULL DEFAULT 0
            )"""
     )
+    card_columns = {row[1] for row in con.execute("PRAGMA table_info(source_cards)")}
+    if "coverage" not in card_columns:
+        con.execute("ALTER TABLE source_cards ADD COLUMN coverage TEXT NOT NULL DEFAULT ''")
+    if "last_error" not in card_columns:
+        con.execute("ALTER TABLE source_cards ADD COLUMN last_error TEXT NOT NULL DEFAULT ''")
+    if "redacted" not in card_columns:
+        con.execute("ALTER TABLE source_cards ADD COLUMN redacted INTEGER NOT NULL DEFAULT 0")
     for name in (
         "sources_body_chars_insert",
         "sources_body_chars_update",
@@ -755,7 +933,10 @@ def connect(data: Path, scan: Path) -> None:
         """CREATE TRIGGER source_cards_insert
            AFTER INSERT ON sources
            BEGIN
-             INSERT INTO source_cards(id, kind, filename, ingested_at, pipeline, status, body_chars, body_preview)
+             INSERT INTO source_cards(
+               id, kind, filename, ingested_at, pipeline, status,
+               body_chars, body_preview, coverage, last_error, redacted
+             )
              VALUES (
                NEW.id,
                IFNULL(NEW.kind, ''),
@@ -764,15 +945,21 @@ def connect(data: Path, scan: Path) -> None:
                IFNULL(NEW.pipeline, ''),
                IFNULL(NEW.status, ''),
                length(NEW.body),
-               replace(replace(substr(NEW.body, 1, 80), char(10), ' '), char(13), ' ')
+               replace(replace(substr(NEW.body, 1, 80), char(10), ' '), char(13), ' '),
+               IFNULL(NEW.coverage, ''),
+               IFNULL(NEW.last_error, ''),
+               IFNULL(NEW.redacted, 0)
              );
            END"""
     )
     con.execute(
         """CREATE TRIGGER source_cards_status
-           AFTER UPDATE OF status, pipeline, filename, kind, ingested_at ON sources
+           AFTER UPDATE OF status, pipeline, filename, kind, ingested_at, coverage, last_error, redacted ON sources
            BEGIN
-             INSERT INTO source_cards(id, kind, filename, ingested_at, pipeline, status, body_chars, body_preview)
+             INSERT INTO source_cards(
+               id, kind, filename, ingested_at, pipeline, status,
+               body_chars, body_preview, coverage, last_error, redacted
+             )
              VALUES (
                NEW.id,
                IFNULL(NEW.kind, ''),
@@ -781,21 +968,30 @@ def connect(data: Path, scan: Path) -> None:
                IFNULL(NEW.pipeline, ''),
                IFNULL(NEW.status, ''),
                length(NEW.body),
-               replace(replace(substr(NEW.body, 1, 80), char(10), ' '), char(13), ' ')
+               replace(replace(substr(NEW.body, 1, 80), char(10), ' '), char(13), ' '),
+               IFNULL(NEW.coverage, ''),
+               IFNULL(NEW.last_error, ''),
+               IFNULL(NEW.redacted, 0)
              )
              ON CONFLICT(id) DO UPDATE SET
                kind=excluded.kind,
                filename=excluded.filename,
                ingested_at=excluded.ingested_at,
                pipeline=excluded.pipeline,
-               status=excluded.status;
+               status=excluded.status,
+               coverage=excluded.coverage,
+               last_error=excluded.last_error,
+               redacted=excluded.redacted;
            END"""
     )
     con.execute(
         """CREATE TRIGGER source_cards_body
            AFTER UPDATE OF body ON sources
            BEGIN
-             INSERT INTO source_cards(id, kind, filename, ingested_at, pipeline, status, body_chars, body_preview)
+             INSERT INTO source_cards(
+               id, kind, filename, ingested_at, pipeline, status,
+               body_chars, body_preview, coverage, last_error, redacted
+             )
              VALUES (
                NEW.id,
                IFNULL(NEW.kind, ''),
@@ -804,7 +1000,10 @@ def connect(data: Path, scan: Path) -> None:
                IFNULL(NEW.pipeline, ''),
                IFNULL(NEW.status, ''),
                length(NEW.body),
-               replace(replace(substr(NEW.body, 1, 80), char(10), ' '), char(13), ' ')
+               replace(replace(substr(NEW.body, 1, 80), char(10), ' '), char(13), ' '),
+               IFNULL(NEW.coverage, ''),
+               IFNULL(NEW.last_error, ''),
+               IFNULL(NEW.redacted, 0)
              )
              ON CONFLICT(id) DO UPDATE SET
                kind=excluded.kind,
@@ -813,9 +1012,16 @@ def connect(data: Path, scan: Path) -> None:
                pipeline=excluded.pipeline,
                status=excluded.status,
                body_chars=excluded.body_chars,
-               body_preview=excluded.body_preview;
+               body_preview=excluded.body_preview,
+               coverage=excluded.coverage,
+               last_error=excluded.last_error,
+               redacted=excluded.redacted;
            END"""
     )
+    # An older library gets the session column before the triggers below start writing it.
+    opening_columns = {row[1] for row in con.execute("PRAGMA table_info(source_openings)")}
+    if opening_columns and "session_id" not in opening_columns:
+        con.execute("ALTER TABLE source_openings ADD COLUMN session_id TEXT NOT NULL DEFAULT ''")
     # Opening fields are written with the row, into their own tables. core never reads the archive columns.
     for name in (
         "sources_excerpt_insert",
@@ -832,39 +1038,43 @@ def connect(data: Path, scan: Path) -> None:
             AFTER INSERT ON sources
             WHEN NEW.redacted=0 AND NEW.kind IN ('user','agent')
             BEGIN
-              INSERT INTO source_openings(id, kind, event_at, project_ref, excerpt)
+              INSERT INTO source_openings(id, kind, event_at, project_ref, excerpt, session_id)
               VALUES (
                 NEW.id,
                 IFNULL(NEW.kind, ''),
                 IFNULL(NEW.event_at, ''),
                 IFNULL(NEW.project_ref, ''),
-                substr(IFNULL(NEW.body, ''), 1, {_OPENING_KEEP})
+                substr(IFNULL(NEW.body, ''), 1, {_OPENING_KEEP}),
+                IFNULL(NEW.session_id, '')
               )
               ON CONFLICT(id) DO UPDATE SET
                 kind=excluded.kind,
                 event_at=excluded.event_at,
                 project_ref=excluded.project_ref,
-                excerpt=excluded.excerpt;
+                excerpt=excluded.excerpt,
+                session_id=excluded.session_id;
             END"""
     )
     con.execute(
         f"""CREATE TRIGGER source_openings_update
-            AFTER UPDATE OF body, kind, event_at, project_ref, redacted ON sources
+            AFTER UPDATE OF body, kind, event_at, project_ref, redacted, session_id ON sources
             WHEN NEW.redacted=0 AND NEW.kind IN ('user','agent')
             BEGIN
-              INSERT INTO source_openings(id, kind, event_at, project_ref, excerpt)
+              INSERT INTO source_openings(id, kind, event_at, project_ref, excerpt, session_id)
               VALUES (
                 NEW.id,
                 IFNULL(NEW.kind, ''),
                 IFNULL(NEW.event_at, ''),
                 IFNULL(NEW.project_ref, ''),
-                substr(IFNULL(NEW.body, ''), 1, {_OPENING_KEEP})
+                substr(IFNULL(NEW.body, ''), 1, {_OPENING_KEEP}),
+                IFNULL(NEW.session_id, '')
               )
               ON CONFLICT(id) DO UPDATE SET
                 kind=excluded.kind,
                 event_at=excluded.event_at,
                 project_ref=excluded.project_ref,
-                excerpt=excluded.excerpt;
+                excerpt=excluded.excerpt,
+                session_id=excluded.session_id;
             END"""
     )
     con.execute(
@@ -934,6 +1144,8 @@ def connect(data: Path, scan: Path) -> None:
         con.execute("ALTER TABLE agents ADD COLUMN plugin_version TEXT NOT NULL DEFAULT ''")
     if agent_columns and "plugin_seen_at" not in agent_columns:
         con.execute("ALTER TABLE agents ADD COLUMN plugin_seen_at TEXT")
+    if agent_columns and "last_channel" not in agent_columns:
+        con.execute("ALTER TABLE agents ADD COLUMN last_channel TEXT NOT NULL DEFAULT ''")
     job_columns = {row[1] for row in con.execute("PRAGMA table_info(host_jobs)")}
     if job_columns and "lease_token" not in job_columns:
         con.execute("ALTER TABLE host_jobs ADD COLUMN lease_token TEXT")
@@ -1013,25 +1225,27 @@ def connect(data: Path, scan: Path) -> None:
     _ensure_owner(con)
     _ensure_default_minimax()
     _ensure_model_catalog()
-    _load_vecs(con)
-    migrate_source_statuses(con)
-    backfill_revision_scopes(con)
-    backfill_revision_basis(con)
-    settle_file_statuses()
-    withdraw_projects_without_repo()
-    rebuild_overviews()
-    _link_relations(con)
+    _ensure_source_statuses_migrated(con)
+    _ensure_relations_linked(con)
     _backfill_undated_focus_statements(con)
-    from rogmem.crystal_index import reindex_crystals
+    from rogmem.crystal_index import ensure_crystal_index_current
     from rogmem.section_index import ensure_index_current
 
-    reindex_crystals(con)
+    ensure_crystal_index_current(con)
     # 段级索引只在口径升版/首次接入时重建一次，不再每次启动全量重建。
     ensure_index_current(con)
     con.commit()
     release_orphaned_leases()
     ensure_password()
-    _attribute_loose_turns()
+    global _RECONCILE_STAGGER_UNTIL, _RECONCILE_DEFERRED_SINCE
+    _FG_GATE.reset()
+    _RECONCILE_DEFERRED_SINCE = 0.0
+    if not defer_backfills:
+        _RECONCILE_STAGGER_UNTIL = 0.0
+        _load_vecs(con)
+        run_deferred_startup_backfills()
+    else:
+        _RECONCILE_STAGGER_UNTIL = time.monotonic() + _RECONCILE_STAGGER_SECONDS
     _start_operation_log_refresher()
     _keep_instant(con, "provider_health", "at", "probed_jd")
     con.execute("CREATE INDEX IF NOT EXISTS provider_health_jd ON provider_health(provider_id, probed_jd)")
@@ -1244,6 +1458,29 @@ def passwordless_enabled() -> bool:
 def user_password_set() -> bool:
     """用户在基础设置里自己设过口令。初始口令 rogmem 不算。"""
     return (get_setting("admin_password_user_set") or "") == "1"
+
+
+_initial_password_hint_cache: tuple[str, bool] | None = None
+_initial_password_hint_lock = threading.Lock()
+
+
+def show_initial_admin_password() -> bool:
+    """Only advertise the public initial password while it is the stored password."""
+    global _initial_password_hint_cache
+    from rogmem import auth
+
+    if _DATA is None or user_password_set():
+        return False
+    encoded = get_setting("admin_password")
+    if not encoded:
+        return False
+    with _initial_password_hint_lock:
+        cached = _initial_password_hint_cache
+        if cached is not None and cached[0] == encoded:
+            return cached[1]
+        result = auth.verify_password(INITIAL_ADMIN_PASSWORD, encoded)
+        _initial_password_hint_cache = (encoded, result)
+        return result
 
 
 def admin_password_required() -> bool:
@@ -1842,8 +2079,22 @@ def _reload_vecs_worker() -> None:
     try:
         while True:
             _VEC_RELOAD_PENDING = False
+            started = time.monotonic()
             try:
-                _VECS.rebuild(_read_all_chunk_vectors(db()))
+                waited = wait_for_foreground_idle()
+                pairs = _read_all_chunk_vectors(db())
+                _VECS.rebuild(
+                    pairs,
+                    validated=True,
+                    yield_every=_VEC_READ_BATCH,
+                    yield_seconds=_VEC_BATCH_YIELD_SECONDS,
+                )
+                elapsed = time.monotonic() - started
+                if elapsed >= 1.0:
+                    print(
+                        f"ROGMEM_BG vec_reload rows={len(pairs)} elapsed={elapsed:.2f}s waited={waited:.2f}s",
+                        flush=True,
+                    )
             except Exception:
                 _VECS.mark_loading()
             if not _VEC_RELOAD_PENDING:
@@ -1859,15 +2110,19 @@ def _read_all_chunk_vectors(con: sqlite3.Connection) -> list[tuple[int, list[flo
     """Every stored chunk vector, read in batches so no single read transaction is long.
 
     One 13-second read starved writers under WAL. Batching by id frees the read between
-    batches. Rows written meanwhile land through ``store.add`` on the write path anyway.
+    batches and yields to foreground HTTP traffic. Rows written meanwhile land through
+    ``store.add`` on the write path anyway.
     """
     pairs: list[tuple[int, list[float]]] = []
     last = 0
+    batch_size = max(1, int(_VEC_READ_BATCH))
+    yield_seconds = float(_VEC_BATCH_YIELD_SECONDS)
     while True:
+        wait_for_foreground_idle()
         rows = con.execute(
             "SELECT id, vec_json FROM chunks WHERE vec_json IS NOT NULL AND text != '' "
             "AND id > ? ORDER BY id LIMIT ?",
-            (last, _VEC_READ_BATCH),
+            (last, batch_size),
         ).fetchall()
         if not rows:
             break
@@ -1880,6 +2135,8 @@ def _read_all_chunk_vectors(con: sqlite3.Connection) -> list[tuple[int, list[flo
             if values:
                 pairs.append((int(row["id"]), values))
         last = int(rows[-1]["id"])
+        if len(rows) >= batch_size:
+            yield_to_foreground(yield_seconds if yield_seconds > 0.0 else 0.0)
     return pairs
 
 
@@ -2011,7 +2268,7 @@ def enroll_reclaim(pubkey_b64: str, device_id: str = "", program: str = "") -> d
                 (device_id, program),
             ).fetchone()
             rotate = row is not None
-        if row is None:
+        if row is None or row["id"].startswith("remote-"):
             return {"ok": False, "error": "没有这条申请"}
         if device_id and row["device_id"] != device_id:
             return {"ok": False, "error": "不是这台设备"}
@@ -2211,7 +2468,7 @@ def enroll_claim(pubkey_b64: str) -> dict:
     return {"ok": True, "wrapped": crypto.b64encode(wrapped), "id": row["id"]}
 
 
-def agent_by_token(token: str, device_id: str | None) -> sqlite3.Row | None:
+def agent_by_token(token: str, device_id: str | None, *, channel: str = "") -> sqlite3.Row | None:
     """Resolve an enabled agent by key and device.
 
     Updating last_used is bookkeeping. When the distill line holds the
@@ -2229,7 +2486,10 @@ def agent_by_token(token: str, device_id: str | None) -> sqlite3.Row | None:
     try:
         con.execute("PRAGMA busy_timeout=50")
         try:
-            con.execute("UPDATE agents SET last_used=? WHERE id=?", (utcnow(), row["id"]))
+            if channel in {"cloud", "local"}:
+                con.execute("UPDATE agents SET last_used=?, last_channel=? WHERE id=?", (utcnow(), channel, row["id"]))
+            else:
+                con.execute("UPDATE agents SET last_used=? WHERE id=?", (utcnow(), row["id"]))
             con.commit()
         finally:
             con.execute("PRAGMA busy_timeout=5000")
@@ -2270,6 +2530,12 @@ def disable_agent(agent_id: str) -> None:
         db().commit()
 
 
+def remote_capacity_error() -> str:
+    """Both issuance and restoration hold LOCK through admission and commit."""
+    count = db().execute("SELECT count(*) FROM agents WHERE id GLOB 'remote-*' AND status='启用'").fetchone()[0]
+    return "已启用 64 个客户端，请先停用不再使用的授权" if count >= 64 else ""
+
+
 def enable_agent(agent_id: str) -> dict:
     """Turn a stopped agent back on. The same key keeps working."""
     with LOCK:
@@ -2283,6 +2549,8 @@ def enable_agent(agent_id: str) -> dict:
             return {"ok": False, "error": "现在不能通过授权"}
         if not row["key_hash"]:
             return {"ok": False, "error": "没有可恢复的授权"}
+        if agent_id.startswith("remote-") and (error := remote_capacity_error()):
+            return {"ok": False, "error": error}
         con.execute("UPDATE agents SET status='启用' WHERE id=?", (agent_id,))
         con.commit()
     return {"ok": True, "status": "启用"}
@@ -2393,22 +2661,29 @@ def delete_agent(agent_id: str) -> dict:
     return {"ok": True}
 
 
-def _fill_session_project(con: sqlite3.Connection, session_id: str, project: str | None) -> None:
-    """Same rule as a history upload: fill an empty repository, do not replace a different one."""
+def _fill_session_project(con: sqlite3.Connection, session_id: str, project: str | None) -> int:
+    """Same rule as a history upload: fill an empty repository, do not replace a different one.
+
+    Returns how many source rows this call actually updated. Triggers that write
+    openings must not inflate that count.
+    """
     from rogmem.hermes_memory import choose_project_ref
 
     session_id = (session_id or "").strip()
     project = (project or "").strip()
     if not session_id or not project:
-        return
+        return 0
     rows = con.execute(
         "SELECT id, IFNULL(project_ref,'') AS project_ref FROM sources WHERE session_id=?",
         (session_id,),
     ).fetchall()
+    updated = 0
     for row in rows:
         chosen = choose_project_ref(row["project_ref"], project)
         if chosen and chosen != row["project_ref"]:
             con.execute("UPDATE sources SET project_ref=? WHERE id=?", (chosen, row["id"]))
+            updated += 1
+    return updated
 
 
 def _stored_basis(value: str | None) -> str | None:
@@ -2881,16 +3156,14 @@ def bind_session_projects(items: list[dict]) -> dict:
     updated = 0
     with LOCK:
         con = db()
-        before = con.total_changes
         for item in items or []:
             if not isinstance(item, dict):
                 continue
-            _fill_session_project(
+            updated += _fill_session_project(
                 con,
                 str(item.get("session_id") or ""),
                 str(item.get("project") or ""),
             )
-        updated = con.total_changes - before
         con.commit()
     return {"ok": True, "updated": updated}
 
@@ -3359,19 +3632,34 @@ def ingest_queued(source_id: str) -> str:
 
 
 def _child_vector_counts(ids: list[str]) -> dict[str, tuple[int, int]]:
-    """How many child chunks still lack a vector. Only the watched rows are asked."""
+    """How many child chunks still lack a vector. Uses covering partial indexes only."""
     if not ids:
         return {}
     marks = ",".join("?" * len(ids))
-    found = db().execute(
-        f"""SELECT source_id,
-                   COUNT(*) AS total,
-                   SUM(CASE WHEN vec_json IS NOT NULL THEN 1 ELSE 0 END) AS done
-            FROM chunks WHERE role!='parent' AND source_id IN ({marks})
-            GROUP BY source_id""",
-        ids,
-    ).fetchall()
-    return {row["source_id"]: (int(row["done"] or 0), int(row["total"] or 0)) for row in found}
+    totals = {
+        row["source_id"]: int(row["total"] or 0)
+        for row in db().execute(
+            f"""SELECT source_id, COUNT(*) AS total
+                FROM chunks WHERE role!='parent' AND source_id IN ({marks})
+                GROUP BY source_id""",
+            ids,
+        ).fetchall()
+    }
+    if not totals:
+        return {}
+    missing = {
+        row["source_id"]: int(row["missing"] or 0)
+        for row in db().execute(
+            f"""SELECT source_id, COUNT(*) AS missing
+                FROM chunks WHERE role!='parent' AND vec_json IS NULL AND source_id IN ({marks})
+                GROUP BY source_id""",
+            ids,
+        ).fetchall()
+    }
+    return {
+        sid: (max(0, total - missing.get(sid, 0)), total)
+        for sid, total in totals.items()
+    }
 
 
 def source_rows_by_ids(ids: list[str]) -> list[dict]:
@@ -3379,14 +3667,9 @@ def source_rows_by_ids(ids: list[str]) -> list[dict]:
     clean = [str(item) for item in ids if str(item)][:60]
     if not clean:
         return []
-    columns = (
-        "s.id,s.kind,substr(s.body,1,80) AS preview,"
-        f"{_SHOWN_DEVICE} AS device_name,{_SHOWN_AGENT} AS agent_name,"
-        "s.status,s.coverage,s.ingested_at,s.project_ref,s.filename,s.last_error,s.redacted,s.pipeline"
-    )
     counts = _child_vector_counts(clean)
     out = []
-    for row in _source_page(columns, clean):
+    for row in _source_card_page(clean, include_turn=False):
         item = dict(row)
         item["note"] = list_note(item)
         done, total = counts.get(item["id"], (0, 0))
@@ -3679,6 +3962,107 @@ def _rewrite_pipeline_stages(text: str) -> str:
     return body
 
 
+SOURCE_STATUS_MIGRATION_VERSION = 1
+
+
+def _ensure_source_statuses_migrated(
+    con: sqlite3.Connection, version: int = SOURCE_STATUS_MIGRATION_VERSION
+) -> bool:
+    try:
+        row = con.execute(
+            "SELECT v FROM settings WHERE k='source_statuses_migration_version'"
+        ).fetchone()
+    except sqlite3.OperationalError:
+        return False
+    if row is not None and str(row[0]) == str(version):
+        return False
+    migrate_source_statuses(con)
+    con.execute(
+        "INSERT INTO settings(k,v) VALUES('source_statuses_migration_version',?)"
+        " ON CONFLICT(k) DO UPDATE SET v=excluded.v",
+        (str(version),),
+    )
+    return True
+
+
+STARTUP_BACKFILL_VERSIONS = {
+    "revision_scopes_backfill_version": 1,
+    "revision_basis_backfill_version": 1,
+    "file_statuses_startup_version": 1,
+    "projects_repo_withdraw_version": 1,
+    "overviews_backfill_version": 1,
+    "loose_turns_attribution_version": 1,
+}
+
+
+def _startup_version_done(key: str, version: int) -> bool:
+    if _DB is None:
+        return True
+    con = db()
+    try:
+        row = con.execute("SELECT v FROM settings WHERE k=?", (key,)).fetchone()
+    except sqlite3.OperationalError:
+        return True
+    return row is not None and str(row[0]) == str(version)
+
+
+def _mark_startup_version(key: str, version: int) -> None:
+    con = db()
+    con.execute(
+        "INSERT INTO settings(k,v) VALUES(?,?)"
+        " ON CONFLICT(k) DO UPDATE SET v=excluded.v",
+        (key, str(version)),
+    )
+    con.commit()
+
+
+def _run_versioned_startup_step(key: str, version: int, fn) -> bool:
+    """Gate a one-time backfill without holding LOCK across its read scan.
+
+    The runner itself must open a read-only connection for scans and only take
+    LOCK for short verified writes. This step only checks/sets the version key.
+    """
+    with LOCK:
+        if _DB is None:
+            return False
+        if _startup_version_done(key, version):
+            return False
+    fn(None)
+    with LOCK:
+        if _DB is None:
+            return False
+        if _startup_version_done(key, version):
+            return False
+        _mark_startup_version(key, version)
+        return True
+
+
+def run_deferred_startup_backfills() -> dict[str, bool]:
+    """Execute one-time startup backfills behind per-step version gates and lock boundaries.
+
+    Called synchronously in tests/CLI (connect default) and deferred past uvicorn listen in
+    server mode so a 6GB+ production DB binds port 18080 in seconds even on first upgrade.
+    """
+    steps = (
+        ("revision_scopes_backfill_version", lambda _con=None: backfill_revision_scopes()),
+        ("revision_basis_backfill_version", lambda _con=None: backfill_revision_basis()),
+        ("file_statuses_startup_version", lambda _con=None: settle_file_statuses()),
+        ("projects_repo_withdraw_version", lambda _con=None: withdraw_projects_without_repo()),
+        ("overviews_backfill_version", lambda _con=None: rebuild_overviews()),
+        ("loose_turns_attribution_version", lambda _con=None: _attribute_loose_turns()),
+    )
+    started = time.monotonic()
+    ran: dict[str, bool] = {}
+    for key, fn in steps:
+        wait_for_foreground_idle()
+        ran[key] = _run_versioned_startup_step(key, STARTUP_BACKFILL_VERSIONS[key], fn)
+    elapsed = time.monotonic() - started
+    if any(ran.values()) and elapsed >= 1.0:
+        executed = ",".join(k for k, v in ran.items() if v)
+        print(f"ROGMEM_BG startup_backfills ran={executed} elapsed={elapsed:.2f}s", flush=True)
+    return ran
+
+
 def migrate_source_statuses(con: sqlite3.Connection) -> None:
     """Rename statuses from the old list onto the parse / vector / distill list."""
     con.execute("UPDATE sources SET status=? WHERE status='正文不足'", (ST_NO_BODY,))
@@ -3767,15 +4151,21 @@ def scan_dir(force: bool = True) -> int:
     if not force and interval and time.time() - _LAST_SCAN < interval:
         return 0
     allowed = accepted_suffixes()
+    started = time.monotonic()
+    waited = 0.0
     n = 0
     for path in sorted(root.iterdir()):
         if not path.is_file() or path.name.startswith("."):
             continue
         if path.suffix.lower().lstrip(".") not in allowed:
             continue
+        waited += wait_for_foreground_idle()
         ingest_file(path)
         n += 1
     _LAST_SCAN = time.time()
+    elapsed = time.monotonic() - started
+    if elapsed >= 1.0:
+        print(f"ROGMEM_BG scan_dir files={n} elapsed={elapsed:.2f}s waited={waited:.2f}s", flush=True)
     return n
 
 
@@ -5051,7 +5441,11 @@ def _resume_point(source) -> str:
 
 
 def _sketch_pending(source, pending: list[str]) -> None:
-    """Write the sketches still missing. A failure leaves the pages already in the store."""
+    """Write the sketches still missing. A failure leaves the pages already in the store.
+
+    Pages that must retry keep the checkpoint and go back on the queue. Clearing the stage
+    here would erase「留在待办」and skip the actual retry.
+    """
     mark_pipeline(source["id"], "速写", "run")
     for crystal_id in pending:
         try:
@@ -5065,6 +5459,34 @@ def _sketch_pending(source, pending: list[str]) -> None:
             mark_pipeline(source["id"], "速写", "fail")
             _note_stage_error(source["id"], exc)
             raise
+    remaining = _pending_on_disk(source["id"])
+    if remaining:
+        with LOCK:
+            con = db()
+            row = con.execute(
+                "SELECT kind, lane FROM sources WHERE id=?",
+                (source["id"],),
+            ).fetchone()
+            if row is not None:
+                # 当前 leased 行随后会被标成 done；若还没有 queued，就另插一条，沿用既有重试通道。
+                waiting = con.execute(
+                    "SELECT id FROM queue WHERE source_id=? AND state='queued' LIMIT 1",
+                    (source["id"],),
+                ).fetchone()
+                if waiting is None:
+                    retry_lane = lane_for(kind=row["kind"], origin=ORIGIN_RETRY, legacy_lane=row["lane"])
+                    # attempts=1：调度先让还没试过的来源走，速写重试不插到它们前面。
+                    # 没有更新的待处理来源时，这条重试仍会被取到并实际再写速写。
+                    con.execute(
+                        "INSERT INTO queue(source_id,lane,state,enqueued_at,attempts) VALUES(?, ?, 'queued', ?, 1)",
+                        (source["id"], retry_lane, utcnow()),
+                    )
+                con.execute(
+                    "UPDATE sources SET status=?, last_error=NULL WHERE id=?",
+                    (ST_DISTILLING, source["id"]),
+                )
+            con.commit()
+        return
     _clear_stage(source["id"])
     mark_pipeline(source["id"], "完成", "ok")
 
@@ -5549,11 +5971,14 @@ _GATE_AUTH_CODES = frozenset({"1004", "2049"})
 _GATE_BILLING_CODES = frozenset({"1008", "2053", "2067"})
 _GATE_THROTTLE_CODES = frozenset({"1002", "1039", "1041", "2045", "2046", "2047"})
 _GATE_TRANSIENT_CODES = frozenset({"1000", "1001", "1024", "1033", "2064", "2066"})
+# MiniMax「请调整输入内容」族：输入/输出涉敏、输入非法字符。不是超时/限流/系统抖动。
+_GATE_INPUT_REJECT_CODES = frozenset({"1026", "1027", "1042"})
 _GATE_CODE_ORDER = (
     ("quota_window", _GATE_QUOTA_CODES),
     ("auth", _GATE_AUTH_CODES),
     ("billing", _GATE_BILLING_CODES),
     ("throttle", _GATE_THROTTLE_CODES),
+    ("input_rejected", _GATE_INPUT_REJECT_CODES),
     ("transient", _GATE_TRANSIENT_CODES),
 )
 
@@ -5575,6 +6000,8 @@ def _classify_provider_failure(http_status: int, body_code=None, message: str = 
 
     A business code outranks the status: a quota window hidden in a 200 body still
     classifies. HTTP 429 is a throttle only when no stronger code was named.
+    「调整输入」拒绝（涉敏/非法字符等）不是临时故障：业务码命中，或 422 且正文点名
+    需调整输入时，一律 input_rejected。
     """
     codes = _provider_codes(body_code, message)
     for reason, group in _GATE_CODE_ORDER:
@@ -5584,6 +6011,13 @@ def _classify_provider_failure(http_status: int, body_code=None, message: str = 
         return "auth"
     if http_status == 429:
         return "throttle"
+    text = str(message or "")
+    if http_status == 422 and re.search(
+        r"new_sensitive|unprocessable_entity|调整输入|输入内容涉敏|输出内容涉敏",
+        text,
+        re.I,
+    ):
+        return "input_rejected"
     return "unknown"
 
 
@@ -5617,8 +6051,12 @@ def _provider_failure_exc(http_status: int, message: str, *, body_code=None, ret
     reason = _classify_provider_failure(http_status, body_code, message)
     if reason == "auth":
         return AuthPause("外部模型鉴权失败")
-    if reason in {"throttle", "quota_window", "billing"}:
-        return ProviderRefused(message, reason=reason, retry_after=retry_after, code=str(body_code or ""))
+    if reason in {"throttle", "quota_window", "billing", "input_rejected"}:
+        code = str(body_code or "").strip()
+        if not code:
+            found = _provider_codes(message)
+            code = next(iter(sorted(found & _GATE_INPUT_REJECT_CODES)), next(iter(sorted(found)), ""))
+        return ProviderRefused(message, reason=reason, retry_after=retry_after, code=code)
     return ModelCallFailed(message)
 
 
@@ -7101,7 +7539,30 @@ def _owner_sketch_for_distill() -> str:
     return (getattr(hydrate(row), "sketch_md", "") or "").strip()
 
 
-def _latest_event_at(crystal_id: str) -> str:
+def _statement_source_clock(con: sqlite3.Connection, st) -> str:
+    """Speech clock for one statement hit: its own event_at, else its source's, filtered by _speech_instant."""
+    try:
+        own = str(st["event_at"] or "").strip()
+    except (IndexError, KeyError):
+        own = ""
+    sid = str(st["source_id"] or "").strip()
+    source_event = basis = ingested = ""
+    if sid:
+        try:
+            row = con.execute(
+                """SELECT IFNULL(event_at,'') AS event_at, IFNULL(event_basis,'') AS event_basis,
+                          IFNULL(ingested_at,'') AS ingested_at
+                   FROM sources WHERE id=?""",
+                (sid,),
+            ).fetchone()
+        except sqlite3.Error:
+            row = None
+        if row is not None:
+            source_event, basis, ingested = row["event_at"], row["event_basis"], row["ingested_at"]
+    return _statement_speech_clock(own, source_event, basis, ingested)
+
+
+def _latest_event_at(crystal_id: str, con: sqlite3.Connection | None = None) -> str:
     """The latest time a statement already on this page was said. Empty if none was dated.
 
     A revision only counts when its clock is speech. A file's last write, and a
@@ -7109,10 +7570,11 @@ def _latest_event_at(crystal_id: str) -> str:
     """
     if not crystal_id:
         return ""
-    try:
-        con = db()
-    except Exception:
-        return ""
+    if con is None:
+        try:
+            con = db()
+        except Exception:
+            return ""
     found: list[tuple[datetime, str]] = []
     queries = (
         """SELECT st.event_at, src.event_basis, src.ingested_at
@@ -7230,7 +7692,10 @@ def _llm_draft(
     pages = parse_pages(content)
     if pages:
         return {"markdown_pages": pages}
-    return _model_json(content, reason)
+    stripped = (content or "").lstrip()
+    if stripped[:1] in "{[":
+        return _model_json(content, reason)
+    return {"markdown_pages": []}
 
 
 def _match0_new_raw() -> dict:
@@ -7287,8 +7752,8 @@ def _with_approved_draft(text: str, kind: str = "", **integrate_kw) -> dict:
         ingested_at=str(filled.get("ingested_at") or ""),
         event_basis=str(filled.get("event_basis") or ""),
     )
-    if isinstance(produced, dict) and produced.get("markdown_pages"):
-        filled["markdown_pages"] = produced["markdown_pages"]
+    if isinstance(produced, dict) and "markdown_pages" in produced:
+        filled["markdown_pages"] = list(produced.get("markdown_pages") or [])
         return filled
     drafts = list_draft_crystals(produced)
     if not drafts:
@@ -7633,6 +8098,35 @@ def _raise_if_new_land_unwritten(result) -> None:
         raise RuntimeError("identity=new land missing matched_id; refuse silent accept")
 
 
+def _free_active_page_name(con, preferred: str, *, hint: str = "") -> str:
+    """An active-page name that does not collide. preferred when free; otherwise a nearby free name.
+
+    Used when the model marks a different subject but does not supply a distinct title:
+    the new page must still land under a free name, never as a second active row with
+    the same title, and never by discarding the draft.
+    """
+    base = (preferred or "").strip() or "未命名"
+
+    def taken(label: str) -> bool:
+        return (
+            con.execute(
+                "SELECT 1 FROM crystallizations WHERE name=? AND status='active'",
+                (label,),
+            ).fetchone()
+            is not None
+        )
+
+    if not taken(base):
+        return base
+    seed = (hint or "").strip() or base
+    tag = hashlib.sha256(seed.encode("utf-8")).hexdigest()[:8]
+    for i in range(0, 32):
+        candidate = f"{base} · {tag}" if i == 0 else f"{base} · {tag}-{i}"
+        if not taken(candidate):
+            return candidate
+    return f"{base} · {secrets.token_hex(4)}"
+
+
 def _existing_active_named(con, name: str, ctype: str = ""):
     """Reuse an already-active same-name page. Retry must not mint a second id."""
     if con is None or not name:
@@ -7942,9 +8436,8 @@ def _produce_distill_payload(text: str, kind: str = "", **integrate_kw) -> dict:
     integrate_kw = _align_project_candidates(text, integrate_kw)
     match_zero = _is_match_zero(integrate_kw)
     integrate_kw = _with_approved_draft(text, kind, **integrate_kw)
-    pages = integrate_kw.get("markdown_pages")
-    if pages:
-        return {"payload_kind": "markdown", "pages": pages}
+    if "markdown_pages" in integrate_kw:
+        return {"payload_kind": "markdown", "pages": list(integrate_kw.get("markdown_pages") or [])}
     drafts = _approved_drafts(integrate_kw)
     had_mids = bool(drafts)
     common = {
@@ -9265,6 +9758,14 @@ def _merge_existing_page(
     if not page:
         raise RuntimeError("并页没有交回修订")
     page = _shape_merged_page(old, page, keep_missing=partial)
+    if parsed["same"] == "是":
+        # 分节并页只交回改动的小节，没交回的核心节要等上面回补之后才算数：
+        # 拿回补前的局部稿验收，会把"未改动"误判成"挤掉"。回补后仍缺的核心节照样拒收。
+        from rogmem.distill_gate import _cores_in_body
+
+        dropped = sorted(_cores_in_body(old) - _cores_in_body(page))
+        if dropped:
+            raise RuntimeError("same 合并不得挤掉核心节：" + "、".join(dropped))
     kept_old = page.strip() == (old or "").strip()
     sources = (old,) if kept_old else (old, new)
     proposed = parsed["name"] if parsed["same"] == "是" else ""
@@ -9430,10 +9931,14 @@ def sketch_char_limit() -> int:
 
 
 SKETCH_MAX_TOKENS_RETRY = 16384
-# 低于这个字数就不是一份可用的速写（实测有 5 字符的退化产出落库过）。它只用来挡退化，
-# 不抬高正常速写——正常速写中位数在 800 字上下。
+# 软目标：去掉来源标记后不足这个字数，再向模型要一次。它不决定最终能不能留——
+# 完整短句即使低于它也要保存；真正挡退化的是 SKETCH_DEGENERATE_CHARS。
 SKETCH_MIN_CHARS = 40
+# 很短的产出若没有保住这一页自己的内容，视为退化（空、单字应答、实测约 5 字符的退化稿）。
+# 不能单靠字数下限：短页上的完整短句可以短于 8，甚至短于 5。
+SKETCH_DEGENERATE_CHARS = 8
 # 速写不可用时最多留待办重试几轮，超限才判失败并落 run_log（避免无限重试烧额度）。
+# 次数按页面分别计，不让同一来源的不同页面共用。
 SKETCH_TRY_LIMIT = 3
 # 超上限的速写改写几次；改写仍压不到上限就保留完整原文，绝不剪尾（半截不是速写）。
 SKETCH_COMPRESS_TRIES = 2
@@ -9444,6 +9949,43 @@ def _sketch_chars(text: str) -> int:
     from rogmem.pages_md import strip_source_marks
 
     return len(strip_source_marks(text or ""))
+
+
+def _sketch_lexical(text: str) -> str:
+    """Letters, digits and CJK only. Marks, spaces and punctuation are not content."""
+    from rogmem.pages_md import strip_source_marks
+
+    return "".join(ch for ch in strip_source_marks(text or "") if ch.isalnum())
+
+
+def _sketch_overlap(sketch: str, body: str) -> int:
+    from collections import Counter
+
+    return sum((Counter(sketch) & Counter(body)).values())
+
+
+def _sketch_usable(text: str, body: str) -> bool:
+    """Whether a finished sketch reply is usable.
+
+    Judged on the sketch itself after source marks are removed. A complete short
+    sentence is kept even under the soft 40-character target, including a short
+    page whose whole content is only a few characters. Empty output, punctuation,
+    a one-character reply, and a short reply that does not carry the page are not.
+    """
+    sketch = _sketch_lexical(text)
+    if not sketch:
+        return False
+    page = _sketch_lexical(body)
+    shared = _sketch_overlap(sketch, page)
+    # 短页：速写保住了这一页自己的内容，就是完整短句，不因字数少被丢掉。
+    if page and len(page) < SKETCH_MIN_CHARS and shared >= max(1, (len(page) + 1) // 2):
+        return True
+    if len(sketch) <= 1:
+        return False
+    if len(sketch) < SKETCH_DEGENERATE_CHARS:
+        # 长页上的很短产出：只有确实取自这一页的内容才留下，否则当退化。
+        return bool(page) and shared >= max(2, (len(sketch) + 1) // 2)
+    return True
 
 
 def _compress_sketch(text: str, base: str, key: str, model: str, *, limit: int) -> str:
@@ -9528,9 +10070,13 @@ def _ask_sketch(body: str, ctype: str, *, owner: bool) -> str:
             again, again_reason = "", reason
         content = again if (again and again_reason != "length") else ""
     text = _fit_or_compress((content or "").strip(), base, key, model, limit=limit)
-    if _sketch_chars(text) >= SKETCH_MIN_CHARS or len((body or "").strip()) < SKETCH_MIN_CHARS:
+    # 够不够长只决定要不要再要一次。能不能留下，看去掉来源标记后的速写是否可用。
+    if _sketch_chars(text) >= SKETCH_MIN_CHARS and _sketch_usable(text, body):
         return text
-    # 退化的速写（空/极短）：再要一次；仍不行就返回空，交上层判失败——不静默落库。
+    if _sketch_usable(text, body) and len(_sketch_lexical(body)) < SKETCH_MIN_CHARS:
+        return text
+    # 低于软目标或疑似退化：再要一次。第一次已经可用的完整短句不拿第二次覆盖。
+    first = text
     try:
         retry, retry_reason = _complete_chat(
             base, key, dict(payload, max_tokens=max(int(payload["max_tokens"]), SKETCH_MAX_TOKENS_RETRY)), role=role
@@ -9540,7 +10086,11 @@ def _ask_sketch(body: str, ctype: str, *, owner: bool) -> str:
     if retry_reason == "length":
         retry = ""
     text = _fit_or_compress((retry or "").strip(), base, key, model, limit=limit)
-    return text if _sketch_chars(text) >= SKETCH_MIN_CHARS else ""
+    if _sketch_usable(text, body):
+        return text
+    if _sketch_usable(first, body):
+        return first
+    return ""
 
 
 def _drop_pending(con, source_id: str, crystal_id: str) -> None:
@@ -9570,6 +10120,7 @@ def _retry_or_drop_sketch(con, source_id: str, crystal_id: str) -> None:
 
     The old path dropped the checkpoint silently, so a page could sit forever with no sketch and
     no trace. Now the miss is counted (run_log, step=速写) and retried a few passes first.
+    Tries are per page: pages from the same source must not share one counter.
     """
     name = crystal_id
     tries = 0
@@ -9584,9 +10135,16 @@ def _retry_or_drop_sketch(con, source_id: str, crystal_id: str) -> None:
                 loaded = None
             if isinstance(loaded, dict):
                 data = loaded
-                tries = int(data.get("sketch_tries") or 0)
+                raw_tries = data.get("sketch_tries")
+                if isinstance(raw_tries, dict):
+                    tries = int(raw_tries.get(crystal_id) or 0)
+                # 旧版把次数记在整条来源上；升级后按页面重计，不把共用次数摊到这一页。
     tries += 1
-    data["sketch_tries"] = tries
+    by_page = data.get("sketch_tries")
+    if not isinstance(by_page, dict):
+        by_page = {}
+    by_page[crystal_id] = tries
+    data["sketch_tries"] = by_page
     con.execute(
         "UPDATE sources SET stage_json=? WHERE id=?", (json.dumps(data, ensure_ascii=False), source_id)
     )
@@ -10116,7 +10674,13 @@ def _deliver_page(source, catalog: list[dict], page: dict) -> None:
                 (page["name"],),
             ).fetchone()
             if taken is not None:
-                unplaced = "已有同名的一页，这一页没有另存"
+                # 不同主体：以不冲突篇名另存，写入蒸馏记忆；不回滚、不丢草稿。
+                free = _free_active_page_name(
+                    con,
+                    page["name"],
+                    hint=str(source["id"]) + "\n" + str(page.get("body") or ""),
+                )
+                page["name"] = free
         else:
             row, repo = _row_for_named_page(con, source, page, owner, owner_labels)
         if not unplaced and not (page["type"] == "工程" and not repo and row is None):
@@ -10312,6 +10876,27 @@ def _normalize_stage_pages(pages: list) -> list[dict]:
     return drafted
 
 
+def _markdown_page_admissible(source: sqlite3.Row, page: dict) -> bool:
+    """Opening shape gate. Markdown pages are stored as written once the name and type can open."""
+    name = str(page.get("name") or "").strip()
+    ctype = _page_type(page.get("type"))
+    if not name or name in COMMON or name in PLACE_NAMES:
+        return False
+    if name in ORG_NAMES and ctype != "组织":
+        return False
+    if name in PRODUCT_NAMES and ctype != "产品":
+        return False
+    if ctype not in {"人物", "工程", "组织", "产品", "概念"}:
+        return False
+    if ctype == "产品" and any(word in name for word in NOT_PRODUCT):
+        return False
+    if ctype == "工程":
+        repo = _engineering_identity(source, page)
+        if not repo and not str(page.get("id") or "").strip():
+            return False
+    return True
+
+
 def _land_markdown_pages(source: sqlite3.Row, pages: list, *, start: str = "并页") -> None:
     """Merge a drafted page into the stored one, deliver it, then write its sketch.
 
@@ -10319,9 +10904,19 @@ def _land_markdown_pages(source: sqlite3.Row, pages: list, *, start: str = "并�
     page is written into the store before the next page is merged, and before any
     sketch. A retry reuses pages already delivered. 落地 means every page is already merged.
     """
-    drafted = _normalize_stage_pages(pages)
+    drafted = [
+        page
+        for page in _normalize_stage_pages(pages)
+        if page.get("name") == "记忆主人" or _markdown_page_admissible(source, page)
+    ]
     if not drafted:
-        raise RuntimeError("模型没有交出页面")
+        with LOCK:
+            db().execute(
+                "UPDATE sources SET status=?, last_error=NULL, coverage=? WHERE id=?",
+                (ST_NO_CRYSTAL, "none", source["id"]),
+            )
+            db().commit()
+        return
     for page in drafted:
         page["type"] = _page_type(page.get("type")) or "概念"
     if start == "落地":
@@ -10987,18 +11582,18 @@ def _overview_text(con, crystal_id: str, ctype: str, name: str) -> str:
     return f"这是{ctype}「{name}」。" + "。".join(bits) + "。" if bits else "尚无来源"
 
 
-def _overview_from_row(row) -> str:
+def _overview_from_row(row, *, crystal=None) -> str:
     """Thin envelope summary only. Leftover thick 概述 is not a read source."""
-    crystal = hydrate(row)
+    crystal = crystal if crystal is not None else hydrate(row)
     shown = str(crystal.summary or "").strip()
     if shown and shown not in {"尚无来源", "暂无来源"}:
         return shown
     return "尚无来源"
 
 
-def _aliases_from_row(row) -> str:
+def _aliases_from_row(row, *, crystal=None) -> str:
     """Thin envelope aliases only. Leftover thick 别名 is not a read source."""
-    crystal = hydrate(row)
+    crystal = crystal if crystal is not None else hydrate(row)
     if crystal.aliases:
         return "、".join(crystal.aliases)
     return "尚无来源"
@@ -11836,6 +12431,104 @@ def _fts_top(table: str, id_col: str, match: str, limit: int):
     )
 
 
+def _speech_clock_text(event_at, event_basis, ingested_at) -> str:
+    """Stored clock text when it is a speech/event time, else empty. Never invents."""
+    if _speech_instant(event_at, event_basis, ingested_at) is None:
+        return ""
+    return str(event_at or "").strip()
+
+
+def _source_speech_clock(con: sqlite3.Connection, source_id: str) -> str:
+    """Speech/event clock of one source, read through con. File mtime and ingest time are not it."""
+    sid = str(source_id or "").strip()
+    if not sid:
+        return ""
+    try:
+        row = con.execute(
+            """SELECT IFNULL(event_at,'') AS event_at, IFNULL(event_basis,'') AS event_basis,
+                      IFNULL(ingested_at,'') AS ingested_at
+               FROM sources WHERE id=?""",
+            (sid,),
+        ).fetchone()
+    except sqlite3.Error:
+        return ""
+    if row is None:
+        return ""
+    return _speech_clock_text(row["event_at"], row["event_basis"], row["ingested_at"])
+
+
+def _statement_speech_clock(statement_event, source_event, source_basis, source_ingested) -> str:
+    """A statement's own clock when dated, otherwise its source's clock; judged by _speech_instant."""
+    own = str(statement_event or "").strip()
+    if own:
+        return _speech_clock_text(own, source_basis, source_ingested)
+    return _speech_clock_text(source_event, source_basis, source_ingested)
+
+
+_VISIBLE_ISO_RE = re.compile(
+    r"^(\d{4}-\d{2}-\d{2})[T ](\d{2}:\d{2})(?::(\d{2}))?(Z|[+-]\d{2}:\d{2})?$"
+)
+
+
+def _format_visible_event_time(event_at: str) -> str:
+    """Compact human-readable event clock for hit text; full ISO stays in item['event_at']."""
+    when = str(event_at or "").strip()
+    m = _VISIBLE_ISO_RE.match(when)
+    if not m:
+        return when
+    day, hm, sec, tz = m.groups()
+    tz_out = "" if (tz or "") in ("", "Z", "+00:00", "-00:00") else tz
+    if hm == "00:00" and (not sec or sec == "00"):
+        return f"{day}{tz_out}"
+    if sec and sec != "00":
+        return f"{day} {hm}:{sec}{tz_out}"
+    return f"{day} {hm}{tz_out}"
+
+
+def _with_visible_event_time(text: str, event_at: str) -> str:
+    """Prefix a compact real event clock so callers reading only text still see it."""
+    when = str(event_at or "").strip()
+    body = "" if text is None else str(text)
+    if not when:
+        return body
+    stamp = f"[{_format_visible_event_time(when)}]"
+    if body == stamp or body.startswith(stamp + " ") or body.startswith(stamp + "\n"):
+        return body
+    legacy = f"事件时间：{when}"
+    if body == legacy:
+        return stamp
+    if body.startswith(legacy + "\n"):
+        body = body[len(legacy) + 1 :]
+    if not body:
+        return stamp
+    return f"{stamp} {body}"
+
+
+def _mark_search_event(item: dict, when: str) -> None:
+    if when:
+        item["event_at"] = when
+
+
+def _reveal_search_events(items: list[dict]) -> None:
+    """Show each hit's event clock in its text. Runs after ranking and de-duplication."""
+    for item in items:
+        turns = item.pop("_session_turns", None)
+        if turns is not None:
+            clocks = {
+                _format_visible_event_time(clock) if clock else ""
+                for _text, clock in turns
+            }
+            if len(clocks) > 1:
+                # Each turn keeps its own clock; an unknown clock stays unknown.
+                item["text"] = "\n".join(
+                    _with_visible_event_time(text, clock) for text, clock in turns
+                )
+                continue
+        when = str(item.get("event_at") or "").strip()
+        if when:
+            item["text"] = _with_visible_event_time(item.get("text"), when)
+
+
 def _search_chunk(ch: sqlite3.Row, *, semantic: bool, prefer_raw: bool) -> dict:
     item = {
         "source_id": ch["source_id"],
@@ -11843,9 +12536,189 @@ def _search_chunk(ch: sqlite3.Row, *, semantic: bool, prefer_raw: bool) -> dict:
         "text": ch["text"],
         "mark": "原文" if prefer_raw else "尚未写入结晶",
     }
+    _mark_search_event(item, _source_speech_clock(db(), str(ch["source_id"] or "")))
     if semantic:
         item["match"] = "语义"
     return item
+
+
+_RAW_NEIGHBOR_ANCHORS = 6
+_RAW_NEIGHBOR_RADIUS = 2
+_RAW_NEIGHBOR_MAX_TURN_CHARS = 800
+_RAW_NEIGHBOR_ADDED_CHAR_BUDGET = 1800
+
+
+def _enrich_raw_session_neighbors(
+    con: sqlite3.Connection,
+    raw_stream,
+    *,
+    limit: int,
+    prefer_raw: bool,
+    max_anchors: int = _RAW_NEIGHBOR_ANCHORS,
+    radius: int = _RAW_NEIGHBOR_RADIUS,
+    max_turn_chars: int = _RAW_NEIGHBOR_MAX_TURN_CHARS,
+    added_char_budget: int = _RAW_NEIGHBOR_ADDED_CHAR_BUDGET,
+) -> list[dict]:
+    """Attach immediate same-session turns (msg_seq +- radius) in-place to top raw anchors.
+
+    Conversation turns are not independent documents: coreference ("it", "that movie")
+    and immediate follow-up details frequently sit within 1-2 adjacent turns of the
+    highest-scoring hit in the same session. Stitching neighbors in-place onto top
+    anchors (while deduplicating any absorbed turn from later ranks) recovers local
+    conversational continuity without evicting tail hits inside limit.
+    """
+    if limit <= 0:
+        return []
+    candidates: list[dict] = []
+    seen_text: set[str] = set()
+    # Work only on the original ranked result set. Compacting neighboring turns
+    # must not free slots for additional, lower-ranked results.
+    for item in raw_stream:
+        text = item.get("text") or ""
+        if text in seen_text:
+            continue
+        seen_text.add(text)
+        candidates.append(item)
+        if len(candidates) >= limit:
+            break
+    if not candidates:
+        return []
+
+    out: list[dict] = []
+    covered_sources: set[str] = set()
+    anchors_expanded = 0
+    remaining_chars = max(0, added_char_budget)
+    original_turns = {
+        (str(item.get("source_id") or "").strip(), (item.get("text") or "").strip())
+        for item in candidates
+    }
+
+    for item in candidates:
+        if len(out) >= limit:
+            break
+        src_id = str(item.get("source_id") or "").strip()
+        if src_id and src_id in covered_sources:
+            continue
+
+        enriched = item
+        if src_id and anchors_expanded < max_anchors and radius > 0:
+            meta = con.execute(
+                """SELECT IFNULL(session_id, '') AS session_id,
+                          msg_seq,
+                          IFNULL(kind, '') AS kind,
+                          IFNULL(redacted, 0) AS redacted
+                   FROM sources WHERE id=?""",
+                (src_id,),
+            ).fetchone()
+            seq = None
+            if (
+                meta
+                and meta["kind"] in ("user", "agent")
+                and not meta["redacted"]
+                and meta["session_id"].strip()
+                and meta["msg_seq"] is not None
+            ):
+                try:
+                    seq = int(meta["msg_seq"])
+                except (TypeError, ValueError):
+                    seq = None
+            if seq is not None:
+                rows = con.execute(
+                    """SELECT s.id AS source_id, s.msg_seq, c.text,
+                              IFNULL(s.event_at, '') AS event_at,
+                              IFNULL(s.event_basis, '') AS event_basis,
+                              IFNULL(s.ingested_at, '') AS ingested_at
+                       FROM sources s
+                       CROSS JOIN chunks c ON c.source_id = s.id
+                       WHERE s.session_id = ?
+                         AND IFNULL(s.session_id, '') != ''
+                         AND s.msg_seq IS NOT NULL
+                         AND s.kind IN ('user', 'agent')
+                         AND IFNULL(s.redacted, 0) = 0
+                         AND s.msg_seq BETWEEN ? AND ?
+                         AND c.role != 'parent'
+                         AND (? OR IFNULL(c.cited, 0) = 0)
+                       ORDER BY s.msg_seq ASC, c.seq ASC, c.id ASC""",
+                    (meta["session_id"], seq - radius, seq + radius, 1 if prefer_raw else 0),
+                ).fetchall()
+
+                grouped: list[tuple[str, list[str]]] = []
+                by_src: dict[str, list[str]] = {}
+                clocks_by_src: dict[str, str] = {}
+                for row in rows:
+                    nb_src = str(row["source_id"] or "").strip()
+                    if not nb_src or (nb_src != src_id and nb_src in covered_sources):
+                        continue
+                    piece = (row["text"] or "").strip()
+                    if not piece or "已忘掉" in piece:
+                        continue
+                    if nb_src not in by_src:
+                        by_src[nb_src] = []
+                        grouped.append((nb_src, by_src[nb_src]))
+                        clocks_by_src[nb_src] = _speech_clock_text(
+                            row["event_at"], row["event_basis"], row["ingested_at"]
+                        )
+                    by_src[nb_src].append(piece)
+
+                # Spend the shared budget on the closest turns first. Turns already
+                # present in the original results only move next to their anchor.
+                positions = {
+                    str(row["source_id"] or "").strip(): row["msg_seq"]
+                    for row in rows
+                }
+                selected: set[str] = set()
+                neighbor_text: dict[str, str] = {}
+                for nb_src, parts in grouped:
+                    if nb_src != src_id:
+                        text = "\n".join(parts).strip()
+                        if text and len(text) <= max_turn_chars:
+                            neighbor_text[nb_src] = text
+
+                def distance(nb_src: str) -> int:
+                    try:
+                        return abs(int(positions[nb_src]) - seq)
+                    except (KeyError, TypeError, ValueError):
+                        return radius + 1
+
+                for nb_src in sorted(neighbor_text, key=distance):
+                    text = neighbor_text[nb_src]
+                    cost = 0 if (nb_src, text) in original_turns else len(text) + 1
+                    anchor_clock = str(item.get("event_at") or "").strip()
+                    neighbor_clock = clocks_by_src[nb_src]
+                    if neighbor_clock != anchor_clock:
+                        if neighbor_clock:
+                            cost += len(_format_visible_event_time(neighbor_clock)) + 3
+                    if cost <= remaining_chars:
+                        selected.add(nb_src)
+                        remaining_chars -= cost
+
+                window_turns: list[str] = []
+                timed_turns: list[tuple[str, str]] = []
+                included_sources: list[str] = []
+                has_neighbor = False
+                for nb_src, parts in grouped:
+                    if nb_src == src_id:
+                        anchor_txt = (item.get("text") or "").strip()
+                        if anchor_txt:
+                            window_turns.append(anchor_txt)
+                            timed_turns.append((anchor_txt, str(item.get("event_at") or "").strip()))
+                    elif nb_src in selected:
+                        nb_txt = neighbor_text[nb_src]
+                        window_turns.append(nb_txt)
+                        timed_turns.append((nb_txt, clocks_by_src[nb_src]))
+                        included_sources.append(nb_src)
+                        has_neighbor = True
+
+                if has_neighbor and window_turns:
+                    enriched = dict(item)
+                    enriched["text"] = "\n".join(window_turns)
+                    enriched["_session_turns"] = timed_turns
+                    covered_sources.update(included_sources)
+                    anchors_expanded += 1
+
+        out.append(enriched)
+
+    return out
 
 
 def _open_labels(name: str, envelope_json: str, extra: list[str]) -> tuple[str, list[str]]:
@@ -11935,7 +12808,7 @@ def _pages_opened_by(query: str, limit: int) -> list[tuple[str, dict]]:
     The labels themselves are a property of the pages, so a query does not
     parse every envelope again to ask it.
     """
-    from rogmem.crystal_index import excerpt, readable_text
+    from rogmem.crystal_index import relevant_passage, readable_text
     from rogmem.names import name_key, pinyin_key, prepared_names_correspond
 
     text = (query or "").strip()
@@ -11965,17 +12838,15 @@ def _pages_opened_by(query: str, limit: int) -> list[tuple[str, dict]]:
         if not page:
             continue
         shown = readable_text(page["name"] or "", page["body_md"] or "", page["sketch_md"] or "")
-        hits.append(
-            (
-                "page:" + page["id"],
-                {
-                    "crystal": page["name"] or "",
-                    "field": "正文",
-                    "text": excerpt(shown, text) if shown else (page["name"] or ""),
-                    "source_id": "",
-                },
-            )
-        )
+        item = {
+            "crystal": page["name"] or "",
+            "field": "正文",
+            "text": relevant_passage(shown, text) if shown else (page["name"] or ""),
+            "source_id": "",
+        }
+        _mark_search_event(item, _latest_event_at(page["id"], db()))
+        _reveal_search_events([item])
+        hits.append(("page:" + page["id"], item))
     return hits
 
 
@@ -12036,12 +12907,26 @@ def search(query: str, limit: int = 5, *, trace: bool = False) -> dict:
     from rogmem.search_lanes import graph_lane, temporal_lane
     from rogmem.temporal_query import extract_temporal_window
 
+    _recall_t0 = time.perf_counter()
     limit = max(int(limit), 0)
     prefer_raw = _prefer_raw_query(query)
     if limit == 0:
         out = {"crystals": [], "raw": [], "prefer_raw": prefer_raw, "embed": _EMBED}
         if trace:
             out["trace"] = {"lanes": [], "rrf": [], "temporal_window": None}
+        try:
+            from rogmem import recall_audit
+
+            recall_audit.enqueue_search_event(
+                query,
+                crystals=[],
+                raw=[],
+                rrf_rows=[],
+                latency_ms=(time.perf_counter() - _recall_t0) * 1000.0,
+                result_limit=limit,
+            )
+        except Exception:
+            pass
         return out
     pool = _candidate_pool(limit)
     lane_cap = max(pool, DEFAULT_LANE_CAP)
@@ -12066,18 +12951,16 @@ def search(query: str, limit: int = 5, *, trace: bool = False) -> dict:
                 continue
             crystal = db().execute("SELECT name FROM crystallizations WHERE id=?", (st["crystal_id"],)).fetchone()
             statement_crystal_ids.append(st["crystal_id"])
-            statements.append(
-                (
-                    st["id"],
-                    {
-                        "crystal": crystal["name"] if crystal else "",
-                        "field": st["field"],
-                        "text": st["text"],
-                        "source_id": st["source_id"],
-                    },
-                )
-            )
-        from rogmem.crystal_index import excerpt, readable_text
+            item = {
+                "crystal": crystal["name"] if crystal else "",
+                "field": st["field"],
+                "text": st["text"],
+                "source_id": st["source_id"],
+            }
+            _mark_search_event(item, _statement_source_clock(db(), st))
+            _reveal_search_events([item])
+            statements.append((st["id"], item))
+        from rogmem.crystal_index import relevant_passage, readable_text
 
         for row in _fts_top("fts_crystal", "crystal_id", mq, pool):
             page = db().execute(
@@ -12088,17 +12971,15 @@ def search(query: str, limit: int = 5, *, trace: bool = False) -> dict:
                 continue
             statement_crystal_ids.append(page["id"])
             shown = readable_text(page["name"] or "", page["body_md"] or "", page["sketch_md"] or "")
-            statements.append(
-                (
-                    "page:" + page["id"],
-                    {
-                        "crystal": page["name"] or "",
-                        "field": "正文",
-                        "text": excerpt(shown, query),
-                        "source_id": "",
-                    },
-                )
-            )
+            item = {
+                "crystal": page["name"] or "",
+                "field": "正文",
+                "text": relevant_passage(shown, query),
+                "source_id": "",
+            }
+            _mark_search_event(item, _latest_event_at(page["id"], db()))
+            _reveal_search_events([item])
+            statements.append(("page:" + page["id"], item))
         for row in _fts_top("fts_chunk", "chunk_id", mq, pool):
             ch = db().execute("SELECT * FROM chunks WHERE id=?", (int(row["chunk_id"]),)).fetchone()
             if not ch or ch["role"] == "parent" or "已忘掉" in (ch["text"] or ""):
@@ -12161,21 +13042,18 @@ def search(query: str, limit: int = 5, *, trace: bool = False) -> dict:
                     "source_ranks": meta["source_ranks"],
                 }
             )
-    raw = []
-    seen: set[str] = set()
-    for item in rrf_fuse(
-        [
-            cap_per_source(chunks, lane_cap),
-            cap_per_source(vectors, lane_cap),
-        ],
-        lane_names=DEFAULT_RAW_LANE_NAMES,
-    ):
-        if item["text"] in seen:
-            continue
-        seen.add(item["text"])
-        raw.append(item)
-        if len(raw) >= limit:
-            break
+    raw = _enrich_raw_session_neighbors(
+        db(),
+        rrf_fuse(
+            [
+                cap_per_source(chunks, lane_cap),
+                cap_per_source(vectors, lane_cap),
+            ],
+            lane_names=DEFAULT_RAW_LANE_NAMES,
+        ),
+        limit=limit,
+        prefer_raw=prefer_raw,
+    )
     out = {
         "crystals": crystals,
         "raw": raw,
@@ -12209,6 +13087,29 @@ def search(query: str, limit: int = 5, *, trace: bool = False) -> dict:
             ],
             "rrf": rrf_rows,
         }
+    _reveal_search_events(crystals)
+    _reveal_search_events(raw)
+    try:
+        from rogmem.health_telemetry import record_search_outcome
+        from rogmem import recall_audit as _recall_audit
+
+        if not _recall_audit.SUPPRESS_SEARCH_LOG.get():
+            record_search_outcome(query, crystal_hits=len(crystals), raw_hits=len(raw))
+    except Exception:
+        pass
+    try:
+        from rogmem import recall_audit
+
+        recall_audit.enqueue_search_event(
+            query,
+            crystals=crystals,
+            raw=raw,
+            rrf_rows=rrf_rows,
+            latency_ms=(time.perf_counter() - _recall_t0) * 1000.0,
+            result_limit=limit,
+        )
+    except Exception:
+        pass
     return out
 
 
@@ -12459,13 +13360,6 @@ def _resolve_statement_valid_until(field, chapter, event_at, valid_until) -> str
     return (_event_date(event_at).date() + timedelta(days=_soft_ttl_days())).isoformat()
 
 
-def _valid_until_expired(valid_until, now: datetime) -> bool:
-    parsed = parse_valid_until(valid_until)
-    if not parsed:
-        return False
-    return datetime.strptime(parsed, "%Y-%m-%d").date() < now.date()
-
-
 def _row_event_at(row) -> str | None:
     if "event_at" in row.keys() and row["event_at"]:
         return row["event_at"]
@@ -12474,13 +13368,32 @@ def _row_event_at(row) -> str | None:
     return None
 
 
-def _effective_valid_until(row, *, allow_undated: bool):
-    until = row["valid_until"] if "valid_until" in row.keys() else None
-    if until or allow_undated:
-        return until
-    field = row["field"] if "field" in row.keys() else None
-    chapter = row["chapter"] if "chapter" in row.keys() else None
-    return _resolve_statement_valid_until(field, chapter, _row_event_at(row), None)
+def _expired_focus_texts(now: str | datetime | None) -> list[str]:
+    today = _event_date(now).date().isoformat() if now else datetime.now(timezone.utc).date().isoformat()
+    try:
+        rows = db().execute(
+            """SELECT text, valid_until FROM statements
+               WHERE invalid_at IS NULL
+                 AND (COALESCE(field,'') IN ('当前关注')
+                      OR COALESCE(chapter,'') IN ('当前关注与计划','当前关注'))"""
+        ).fetchall()
+    except sqlite3.Error:
+        return []
+    expired = []
+    for row in rows:
+        until = str(row["valid_until"] or "").strip()
+        text = str(row["text"] or "").strip()
+        if text and until and until < today:
+            expired.append(text)
+    return expired
+
+
+def _without_expired_focus(text: str, expired: list[str]) -> str:
+    out = text or ""
+    for item in expired:
+        if item:
+            out = out.replace(item, "")
+    return out
 
 
 def _backfill_undated_focus_statements(con) -> int:
@@ -12663,12 +13576,17 @@ _RECENT_SCAN = 800
 _PREFIX_SLACK = 64
 
 
-def _recent_identity(before_at: str, before_id: str, limit: int, offset: int):
+def _recent_identity(
+    before_at: str, before_id: str, limit: int, offset: int, exclude_session: str = ""
+):
     """Newest openings. This table has no archive body."""
-    sql = """SELECT id, kind, event_at, project_ref, excerpt
+    sql = """SELECT id, kind, event_at, project_ref, excerpt, session_id
              FROM source_openings
              WHERE kind IN ('user','agent')"""
     params: list = []
+    if exclude_session:
+        sql += " AND session_id != ?"
+        params.append(exclude_session)
     if before_at:
         sql += " AND (event_at < ? OR (event_at = ? AND id < ?))"
         params.extend([before_at, before_at, before_id])
@@ -12685,6 +13603,28 @@ def _clip_spoken(text: str, kind: str) -> str:
     if kind == "agent" and len(body) > REPLY_CLIP:
         body = body[:REPLY_CLIP].rstrip() + _CLIP_MARK
     return body
+
+
+@contextmanager
+def _readonly_connection(timeout: float = 5.0):
+    """Open a private read-only SQLite connection that never takes engine.LOCK.
+
+    Callers must not write through this connection. Close it before taking LOCK
+    for any follow-up writes so a long scan cannot starve admin requests.
+    """
+    path = _data_dir() / "rogmem.sqlite"
+    con = sqlite3.connect(
+        f"file:{path}?mode=ro",
+        uri=True,
+        timeout=timeout,
+        check_same_thread=False,
+    )
+    try:
+        con.row_factory = sqlite3.Row
+        con.execute("PRAGMA query_only=ON")
+        yield con
+    finally:
+        con.close()
 
 
 def _copy_cell_prefix(table: str, column: str, rowid: int) -> str:
@@ -12775,7 +13715,8 @@ def backfill_openings(limit: int = 1) -> int:
         steps += 1
         cursor = _opening_cursor("opening_source_rowid")
         row = con.execute(
-            """SELECT rowid, id, IFNULL(kind, ''), IFNULL(event_at, ''), IFNULL(project_ref, '')
+            """SELECT rowid, id, IFNULL(kind, ''), IFNULL(event_at, ''), IFNULL(project_ref, ''),
+                      IFNULL(session_id, '')
                FROM sources WHERE rowid>? ORDER BY rowid LIMIT 1""",
             (cursor,),
         ).fetchone()
@@ -12788,10 +13729,10 @@ def backfill_openings(limit: int = 1) -> int:
         if spoken and exists is None:
             excerpt = _copy_cell_prefix("sources", "body", row[0])
             con.execute(
-                """INSERT INTO source_openings(id, kind, event_at, project_ref, excerpt)
-                   VALUES (?,?,?,?,?)
+                """INSERT INTO source_openings(id, kind, event_at, project_ref, excerpt, session_id)
+                   VALUES (?,?,?,?,?,?)
                    ON CONFLICT(id) DO NOTHING""",
-                (row[1], row[2], row[3], row[4], excerpt),
+                (row[1], row[2], row[3], row[4], excerpt, row[5]),
             )
             con.commit()
             made += 1
@@ -12799,10 +13740,13 @@ def backfill_openings(limit: int = 1) -> int:
     return made
 
 
-def opening_backfill_loop() -> None:
+def opening_backfill_loop(initial_delay: float = 0.0) -> None:
     """Keep filling old rows off the request path. Idle when there is nothing to copy."""
+    if initial_delay > 0:
+        time.sleep(initial_delay)
     while True:
         try:
+            wait_for_foreground_idle()
             made = backfill_openings(limit=1)
         except Exception as exc:
             print(f"ROGMEM_OPENING {type(exc).__name__}", flush=True)
@@ -12811,11 +13755,11 @@ def opening_backfill_loop() -> None:
         time.sleep(0.02 if made else 30)
 
 
-def _has_spoken(before_at: str, before_id: str) -> bool:
+def _has_spoken(before_at: str, before_id: str, exclude_session: str = "") -> bool:
     scanned = 0
     offset = 0
     while scanned < _RECENT_SCAN:
-        rows = _recent_identity(before_at, before_id, _RECENT_PAGE, offset)
+        rows = _recent_identity(before_at, before_id, _RECENT_PAGE, offset, exclude_session)
         if not rows:
             return False
         offset += len(rows)
@@ -12830,7 +13774,9 @@ def _has_spoken(before_at: str, before_id: str) -> bool:
     return False
 
 
-def _pack_recent(budget: int, project: str, before: str) -> tuple[list[dict], bool, dict | None]:
+def _pack_recent(
+    budget: int, project: str, before: str, exclude_session: str = ""
+) -> tuple[list[dict], bool, dict | None]:
     """Newest user lines and clipped replies, across repositories. Files stay out.
 
     The budget is a character budget. Each turn already stored its opening excerpt.
@@ -12838,7 +13784,7 @@ def _pack_recent(budget: int, project: str, before: str) -> tuple[list[dict], bo
     del project
     before_at, before_id = _parse_before(before)
     if budget <= 0:
-        return [], _has_spoken(before_at, before_id), None
+        return [], _has_spoken(before_at, before_id, exclude_session), None
     loaded: list[dict] = []
     used = 0
     truncated = False
@@ -12847,7 +13793,9 @@ def _pack_recent(budget: int, project: str, before: str) -> tuple[list[dict], bo
     scanned = 0
     offset = 0
     while scanned < _RECENT_SCAN and not truncated:
-        rows = _recent_identity(before_at, before_id, min(_RECENT_PAGE, _RECENT_SCAN - scanned), offset)
+        rows = _recent_identity(
+            before_at, before_id, min(_RECENT_PAGE, _RECENT_SCAN - scanned), offset, exclude_session
+        )
         if not rows:
             break
         offset += len(rows)
@@ -12923,7 +13871,29 @@ def _excerpt_item(row, text: str) -> dict:
         "source_id": row["id"],
         "at": row["event_at"],
         "project": (row["project_ref"] or "").strip(),
+        "session_id": _row_session(row),
     }
+
+
+def _row_session(row) -> str:
+    try:
+        return str(row["session_id"] or "").strip()
+    except (IndexError, KeyError):
+        return ""
+
+
+def _session_groups(loaded: list[dict]) -> list[dict]:
+    """Group the returned excerpts by session, in order of first appearance.
+
+    Each group lists its source_ids in the order they appear in loaded.
+    Turns stored without a session share one group whose session_id is "".
+    """
+    groups: dict[str, list[str]] = {}
+    for item in loaded:
+        if item.get("name") != "最近摘录":
+            continue
+        groups.setdefault(str(item.get("session_id") or ""), []).append(item["source_id"])
+    return [{"session_id": sid, "source_ids": ids} for sid, ids in groups.items()]
 
 
 def _core_convention(*, continued: bool, truncated: bool, continuation: dict | None, project: str) -> str:
@@ -12965,6 +13935,7 @@ def _finish_core(
 
     return {
         "loaded": loaded,
+        "sessions": _session_groups(loaded),
         "omitted": omitted,
         "truncated": truncated,
         "continuation": continuation,
@@ -12990,16 +13961,20 @@ def core_memory(
     project: str = "",
     *,
     before: str = "",
+    exclude_session: str = "",
     now: str | datetime | None = None,
 ) -> dict:
+    exclude_session = (exclude_session or "").strip()
     # A locked archive must fail this call quickly. It must not sit until the client gives up.
     db().execute("PRAGMA busy_timeout=1000")
+    _backfill_undated_focus_statements(db())
+    expired_focus = _expired_focus_texts(now)
     row = db().execute(
         "SELECT name, sketch, body FROM crystal_openings WHERE id='owner'"
     ).fetchone()
     owner_name = (row["name"] or "") if row else ""
-    owner_sketch = ((row["sketch"] or "") if row else "").strip()
-    owner_body = (row["body"] or "") if row else ""
+    owner_sketch = _without_expired_focus(((row["sketch"] or "") if row else "").strip(), expired_focus)
+    owner_body = _without_expired_focus((row["body"] or "") if row else "", expired_focus)
     project_row = _opening_for_project(project)
     project_sketch_item = None
     if project_row is not None:
@@ -13008,7 +13983,7 @@ def core_memory(
             project_sketch_item = {"name": project_row["name"] or "工程", "text": project_sketch}
     before_text = (before or "").strip()
     if before_text:
-        loaded, truncated, continuation = _pack_recent(budget, project, before_text)
+        loaded, truncated, continuation = _pack_recent(budget, project, before_text, exclude_session)
         omitted = ["最近摘录"] if truncated else []
         return _finish_core(loaded, omitted, truncated, continuation, continued=True, project=project)
     from rogmem.standing_sketches import pack_for_core
@@ -13020,7 +13995,7 @@ def core_memory(
             sketch_sections.append(project_sketch_item)
         sketch_sections.extend(standing_sections)
         loaded, omitted, used, sketch_cut = _pack_sketches(sketch_sections, budget)
-        excerpts, cut, continuation = _pack_recent(max(0, budget - used), project, "")
+        excerpts, cut, continuation = _pack_recent(max(0, budget - used), project, "", exclude_session)
         if cut and not excerpts:
             omitted.append("最近摘录")
         truncated = sketch_cut or cut or bool(omitted)
@@ -13050,7 +14025,7 @@ def core_memory(
             continue
         loaded.append(sec)
         used += len(sec["text"])
-    excerpts, cut, continuation = _pack_recent(max(0, budget - used), project, "")
+    excerpts, cut, continuation = _pack_recent(max(0, budget - used), project, "", exclude_session)
     if cut and not excerpts:
         omitted.append("最近摘录")
     loaded.extend(excerpts)
@@ -13130,12 +14105,50 @@ def resolve_source_mark(mark: str, con=None) -> str:
     return str(row["id"]) if row is not None else ""
 
 
+_SOURCE_MARK_RE = re.compile(r"[0-9A-Za-z_-]{1,64}")
+
+
 def resolve_source_marks(text: str, con=None) -> list[dict]:
-    """Every 〔源 …〕 id in this text with the source it points to."""
+    """Every 〔源 …〕 id in this text with the source it points to, resolved in batches."""
     from rogmem.pages_md import source_marks
 
+    marks = source_marks(text)
+    if not marks:
+        return []
     con = con or db()
-    return [{"marker": mark, "source_id": resolve_source_mark(mark, con)} for mark in source_marks(text)]
+    resolved: dict[str, str] = {}
+    valid: list[str] = []
+    seen_valid: set[str] = set()
+    for mark in marks:
+        short = str(mark or "").strip()
+        if short and short not in seen_valid and _SOURCE_MARK_RE.fullmatch(short):
+            seen_valid.add(short)
+            valid.append(short)
+    for start in range(0, len(valid), 500):
+        chunk = valid[start : start + 500]
+        placeholders = ",".join("?" * len(chunk))
+        for row in con.execute(f"SELECT id FROM sources WHERE id IN ({placeholders})", chunk):
+            sid = str(row["id"])
+            resolved[sid] = sid
+    remaining = [m for m in valid if m not in resolved and len(m) >= SOURCE_SHORT_MIN]
+    for start in range(0, len(remaining), 200):
+        chunk = remaining[start : start + 200]
+        values_sql = ",".join("(?,?,?)" for _ in chunk)
+        params: list[str] = []
+        for short in chunk:
+            low, high = _id_prefix_bounds(short)
+            params.extend((short, low, high))
+        rows = con.execute(
+            f"WITH marks(prefix, low, high) AS (VALUES {values_sql}) "
+            "SELECT m.prefix, ("
+            "  SELECT s.id FROM sources s WHERE s.id >= m.low AND s.id < m.high ORDER BY s.rowid LIMIT 1"
+            ") AS sid FROM marks m",
+            params,
+        ).fetchall()
+        for row in rows:
+            if row["sid"] is not None:
+                resolved[str(row["prefix"])] = str(row["sid"])
+    return [{"marker": mark, "source_id": resolved.get(str(mark or "").strip(), "")} for mark in marks]
 
 
 def _paragraph_attribution(con, source):
@@ -13270,16 +14283,14 @@ def _proper_name_ok(name: str, ctype: str, quote: str) -> bool:
 
 def withdraw_projects_without_repo() -> int:
     """A project page without a remote or root commit is not a project."""
-    changed = 0
-    with LOCK:
-        con = db()
-        rows = con.execute(
+    with _readonly_connection() as ro:
+        rows = [dict(row) for row in ro.execute(
             "SELECT * FROM crystallizations WHERE type='工程' AND status='active'"
-        ).fetchall()
-        now = utcnow()
+        )]
+        candidates: list[dict] = []
         for row in rows:
             summary = _summary_slots_from_row(row)
-            statements = con.execute(
+            statements = ro.execute(
                 "SELECT text, quote FROM statements WHERE crystal_id=? AND invalid_at IS NULL",
                 (row["id"],),
             ).fetchall()
@@ -13291,23 +14302,51 @@ def withdraw_projects_without_repo() -> int:
                 continue
             if (row["body_md"] or "").strip():
                 continue
+            candidates.append(row)
+    changed = 0
+    now = utcnow()
+    for row in candidates:
+        wait_for_foreground_idle()
+        with LOCK:
+            con = db()
+            live = con.execute(
+                "SELECT id, name, status, IFNULL(body_md,'') AS body_md FROM crystallizations WHERE id=?",
+                (row["id"],),
+            ).fetchone()
+            if live is None or live["status"] != "active" or (live["body_md"] or "").strip():
+                continue
+            summary = _summary_slots_from_row(
+                con.execute("SELECT * FROM crystallizations WHERE id=?", (row["id"],)).fetchone()
+            )
+            statements = con.execute(
+                "SELECT text, quote FROM statements WHERE crystal_id=? AND invalid_at IS NULL",
+                (row["id"],),
+            ).fetchall()
+            hay = "\n".join(
+                [summary.get("仓库地址") or ""]
+                + [(item["text"] or "") + "\n" + (item["quote"] or "") for item in statements]
+            )
+            if _repo_identity(hay):
+                continue
             con.execute("UPDATE crystallizations SET status='已撤回' WHERE id=?", (row["id"],))
             con.execute(
                 "UPDATE statements SET invalid_at=? WHERE crystal_id=? AND invalid_at IS NULL",
                 (now, row["id"]),
             )
-            con.execute("UPDATE edges SET ended=1 WHERE (src=? OR dst=?) AND ended=0", (row["id"], row["id"]))
+            con.execute(
+                "UPDATE edges SET ended=1 WHERE (src=? OR dst=?) AND ended=0",
+                (row["id"], row["id"]),
+            )
             _record_revision(
                 con,
                 row["id"],
                 "撤回：工程没有仓库身份",
                 actor="系统",
-                change=f"撤回「{row['name']}」。",
+                change=f"撤回「{live['name']}」。",
                 basis="工程没有仓库身份，不能作为工程发布。",
             )
-            changed += 1
-        if changed:
             con.commit()
+            changed += 1
     return changed
 
 
@@ -13350,6 +14389,29 @@ def _relation_kinds(chapter: str, text: str, name: str) -> list[str]:
     if chapter == "关联" or re.search(linked, text or ""):
         kinds.append("关联")
     return kinds
+
+
+RELATIONS_BACKFILL_VERSION = 1
+
+
+def _ensure_relations_linked(
+    con: sqlite3.Connection, version: int = RELATIONS_BACKFILL_VERSION
+) -> bool:
+    try:
+        row = con.execute(
+            "SELECT v FROM settings WHERE k='relations_backfill_version'"
+        ).fetchone()
+    except sqlite3.OperationalError:
+        return False
+    if row is not None and str(row[0]) == str(version):
+        return False
+    _link_relations(con)
+    con.execute(
+        "INSERT INTO settings(k,v) VALUES('relations_backfill_version',?)"
+        " ON CONFLICT(k) DO UPDATE SET v=excluded.v",
+        (str(version),),
+    )
+    return True
 
 
 def _link_relations(con: sqlite3.Connection, statement_id: str = "") -> None:
@@ -13407,22 +14469,54 @@ def _birth_text(summary: dict) -> str:
     return ""
 
 
-def backfill_revision_basis(con) -> None:
-    """A stored basis that no longer fits a log line is the evidence index. Keep the claim."""
-    rows = con.execute(
-        "SELECT id, basis FROM revisions WHERE basis IS NOT NULL AND length(basis) > ?",
-        (_GIST_LIMIT,),
-    ).fetchall()
-    for row in rows:
-        fitted = clip_revision_gist(row["basis"])
-        if fitted != (row["basis"] or ""):
-            con.execute("UPDATE revisions SET basis=? WHERE id=?", (fitted, row["id"]))
+def backfill_revision_basis(con=None) -> None:
+    """A stored basis that no longer fits a log line is the evidence index. Keep the claim.
+
+    When con is provided (tests / caller-owned txn), work on that connection.
+    Otherwise scan on a read-only connection and only take LOCK for short verified writes.
+    """
+    if con is not None:
+        rows = con.execute(
+            "SELECT id, basis FROM revisions WHERE basis IS NOT NULL AND length(basis) > ?",
+            (_GIST_LIMIT,),
+        ).fetchall()
+        for row in rows:
+            fitted = clip_revision_gist(row["basis"])
+            if fitted != (row["basis"] or ""):
+                con.execute("UPDATE revisions SET basis=? WHERE id=?", (fitted, row["id"]))
+        return
+    with _readonly_connection() as ro:
+        rows = ro.execute(
+            "SELECT id, basis FROM revisions WHERE basis IS NOT NULL AND length(basis) > ?",
+            (_GIST_LIMIT,),
+        ).fetchall()
+        planned = [
+            (row["id"], clip_revision_gist(row["basis"]))
+            for row in rows
+            if clip_revision_gist(row["basis"]) != (row["basis"] or "")
+        ]
+    for start in range(0, len(planned), _BACKFILL_WRITE_BATCH):
+        wait_for_foreground_idle()
+        batch = planned[start : start + _BACKFILL_WRITE_BATCH]
+        with LOCK:
+            wcon = db()
+            for rid, fitted in batch:
+                row = wcon.execute("SELECT basis FROM revisions WHERE id=?", (rid,)).fetchone()
+                if row is None:
+                    continue
+                if clip_revision_gist(row["basis"] or "") != fitted:
+                    continue
+                if fitted == (row["basis"] or ""):
+                    continue
+                wcon.execute("UPDATE revisions SET basis=? WHERE id=?", (fitted, rid))
+            wcon.commit()
 
 
-def backfill_revision_scopes(con) -> None:
-    """Fill scope once from stored snapshots. Later reads do not open the snapshots."""
+def _plan_revision_scopes(con) -> list[tuple[str, str]]:
+    """Compute (revision_id, scope) for rows that still need a scope. Read-only safe."""
     crystals = con.execute("SELECT DISTINCT crystal_id FROM revisions WHERE scope IS NULL").fetchall()
     blank = {"name": "", "body": "", "sketch": ""}
+    planned: list[tuple[str, str]] = []
     for crystal in crystals:
         rows = con.execute(
             "SELECT id, page_json, scope FROM revisions WHERE crystal_id=? ORDER BY id",
@@ -13438,55 +14532,116 @@ def backfill_revision_scopes(con) -> None:
                     scope = _scope_between(before, state) or "未改标题、正文或速写"
                 else:
                     scope = ""
-                con.execute("UPDATE revisions SET scope=? WHERE id=?", (scope, row["id"]))
+                planned.append((row["id"], scope))
             if state is not None:
                 before = state
             elif before is not None:
                 before = False
+    return planned
+
+
+def backfill_revision_scopes(con=None) -> None:
+    """Fill scope once from stored snapshots. Later reads do not open the snapshots.
+
+    When con is provided (tests / caller-owned txn), write on that connection.
+    Otherwise plan on a read-only connection and only take LOCK for short verified writes.
+    """
+    if con is not None:
+        for rid, scope in _plan_revision_scopes(con):
+            con.execute("UPDATE revisions SET scope=? WHERE id=?", (scope, rid))
+        return
+    with _readonly_connection() as ro:
+        planned = _plan_revision_scopes(ro)
+    for start in range(0, len(planned), _BACKFILL_WRITE_BATCH):
+        wait_for_foreground_idle()
+        batch = planned[start : start + _BACKFILL_WRITE_BATCH]
+        with LOCK:
+            wcon = db()
+            for rid, scope in batch:
+                row = wcon.execute("SELECT scope FROM revisions WHERE id=?", (rid,)).fetchone()
+                if row is None or row["scope"] is not None:
+                    continue
+                wcon.execute("UPDATE revisions SET scope=? WHERE id=?", (scope, rid))
+            wcon.commit()
 
 
 def settle_file_statuses() -> None:
-    """Correct a file's status from whether its id has a revision. Do not read revision text."""
-    with LOCK:
-        con = db()
-        migrate_source_statuses(con)
-        demote = con.execute(
-            """SELECT id FROM sources
+    """Correct a file's status from whether its id has a revision. Do not read revision text.
+
+    The candidate scan runs on a read-only connection so a large sources table cannot
+    hold engine.LOCK for ten-plus seconds during maintain(). Writes re-check under LOCK.
+    """
+    demote_sql = """SELECT id FROM sources
                WHERE kind='file' AND status=?
                  AND NOT EXISTS (SELECT 1 FROM statements WHERE statements.source_id = sources.id)
-                 AND NOT EXISTS (SELECT 1 FROM revisions WHERE revisions.source_id = sources.id)""",
-            (ST_CRYSTAL,),
-        ).fetchall()
-        for row in demote:
-            _mark_no_crystal(con, row["id"])
-        promote = con.execute(
-            """SELECT id, IFNULL(pipeline,'') AS pipeline, IFNULL(status,'') AS status FROM sources
+                 AND NOT EXISTS (SELECT 1 FROM revisions WHERE revisions.source_id = sources.id)"""
+    promote_sql = """SELECT id, IFNULL(pipeline,'') AS pipeline, IFNULL(status,'') AS status FROM sources
                WHERE kind='file' AND status=?
                  AND EXISTS (SELECT 1 FROM revisions WHERE revisions.source_id = sources.id)
-                 AND NOT EXISTS (SELECT 1 FROM statements WHERE statements.source_id = sources.id)""",
-            (ST_NO_CRYSTAL,),
-        ).fetchall()
-        for row in promote:
-            con.execute(
-                "UPDATE sources SET status=?, coverage='pages' WHERE id=?",
-                (ST_CRYSTAL, row["id"]),
-            )
-            if mark_is_no_crystal(row["pipeline"], row["status"]):
-                _set_pipeline(con, row["id"], "完成", "ok")
+                 AND NOT EXISTS (SELECT 1 FROM statements WHERE statements.source_id = sources.id)"""
+    with _readonly_connection() as ro:
+        demote_ids = [row["id"] for row in ro.execute(demote_sql, (ST_CRYSTAL,)).fetchall()]
+        promote_rows = [dict(row) for row in ro.execute(promote_sql, (ST_NO_CRYSTAL,)).fetchall()]
+    if not demote_ids and not promote_rows:
+        with LOCK:
+            if _DB is not None:
+                _ensure_source_statuses_migrated(db())
+                db().commit()
+        return
+    with LOCK:
+        con = db()
+        _ensure_source_statuses_migrated(con)
         con.commit()
+    batch_size = max(1, int(_BACKFILL_WRITE_BATCH))
+    for start in range(0, len(demote_ids), batch_size):
+        wait_for_foreground_idle()
+        with LOCK:
+            con = db()
+            for sid in demote_ids[start : start + batch_size]:
+                row = con.execute(
+                    """SELECT id FROM sources
+                       WHERE id=? AND kind='file' AND status=?
+                         AND NOT EXISTS (SELECT 1 FROM statements WHERE statements.source_id = sources.id)
+                         AND NOT EXISTS (SELECT 1 FROM revisions WHERE revisions.source_id = sources.id)""",
+                    (sid, ST_CRYSTAL),
+                ).fetchone()
+                if row is not None:
+                    _mark_no_crystal(con, sid)
+            con.commit()
+    for start in range(0, len(promote_rows), batch_size):
+        wait_for_foreground_idle()
+        with LOCK:
+            con = db()
+            for item in promote_rows[start : start + batch_size]:
+                row = con.execute(
+                    """SELECT id, IFNULL(pipeline,'') AS pipeline, IFNULL(status,'') AS status FROM sources
+                       WHERE id=? AND kind='file' AND status=?
+                         AND EXISTS (SELECT 1 FROM revisions WHERE revisions.source_id = sources.id)
+                         AND NOT EXISTS (SELECT 1 FROM statements WHERE statements.source_id = sources.id)""",
+                    (item["id"], ST_NO_CRYSTAL),
+                ).fetchone()
+                if row is None:
+                    continue
+                con.execute(
+                    "UPDATE sources SET status=?, coverage='pages' WHERE id=?",
+                    (ST_CRYSTAL, row["id"]),
+                )
+                if mark_is_no_crystal(row["pipeline"], row["status"]):
+                    _set_pipeline(con, row["id"], "完成", "ok")
+            con.commit()
 
 
 def rebuild_overviews() -> None:
-    with LOCK:
-        con = db()
-        for row in con.execute("SELECT id, type, name FROM crystallizations"):
-            _persist_overview(
-                con,
-                row["id"],
-                row["type"],
-                row["name"],
-                holder="rebuild:overview",
-            )
+    """Rebuild overviews without holding LOCK across the whole crystallizations table."""
+    with _readonly_connection() as ro:
+        rows = [
+            (row["id"], row["type"], row["name"])
+            for row in ro.execute("SELECT id, type, name FROM crystallizations")
+        ]
+    for cid, ctype, name in rows:
+        wait_for_foreground_idle()
+        with LOCK:
+            _persist_overview(db(), cid, ctype, name, holder="rebuild:overview")
 
 
 def display_status(kind: str, status: str) -> str:
@@ -13540,6 +14695,45 @@ def _source_page(columns: str, ids: list[str]) -> list:
         ids,
     ).fetchall()
     by_id = {row["id"]: row for row in fetched}
+    return [by_id[item] for item in ids if item in by_id]
+
+
+def _source_card_page(ids: list[str], *, include_turn: bool = True) -> list:
+    """Read file list metadata without crossing sources.body overflow pages.
+
+    In sources, columns after body (status, coverage, filename, last_error, redacted,
+    pipeline) force SQLite to walk the entire overflow-page chain of body. Reading only
+    pre-body columns from sources and post-body metadata from source_cards avoids every
+    overflow page read. Any id missing from source_cards falls back to _source_page.
+    """
+    if not ids:
+        return []
+    marks = ",".join("?" * len(ids))
+    turn_col = ",IFNULL(s.turn_id,'') AS turn_id" if include_turn else ""
+    card_cols = (
+        "s.id,s.kind,c.body_preview AS preview,"
+        f"{_SHOWN_DEVICE} AS device_name,{_SHOWN_AGENT} AS agent_name,"
+        "c.status,c.coverage,s.ingested_at,s.project_ref,c.filename,"
+        f"c.last_error,c.redacted,c.pipeline{turn_col}"
+    )
+    fetched = db().execute(
+        f"""SELECT {card_cols}
+            FROM {_NAMED_SOURCES}
+            JOIN source_cards c ON c.id = s.id
+            WHERE s.id IN ({marks})""",
+        ids,
+    ).fetchall()
+    by_id = {row["id"]: row for row in fetched}
+    missing = [item for item in ids if item not in by_id]
+    if missing:
+        fallback_cols = (
+            "s.id,s.kind,substr(s.body,1,80) AS preview,"
+            f"{_SHOWN_DEVICE} AS device_name,{_SHOWN_AGENT} AS agent_name,"
+            "s.status,s.coverage,s.ingested_at,s.project_ref,s.filename,"
+            f"s.last_error,s.redacted,s.pipeline{turn_col}"
+        )
+        for row in _source_page(fallback_cols, missing):
+            by_id[row["id"]] = row
     return [by_id[item] for item in ids if item in by_id]
 
 
@@ -13695,24 +14889,48 @@ def list_sources(
 ) -> dict:
     clause, args = _sources_where(tab, query, kind, device, agent, project, session, turn)
     joined = f"FROM {_NAMED_SOURCES} WHERE {clause}"
-    # Session rows hover the whole body. File rows show a filename, so a missing name only needs a short stand-in.
-    held = "s.body" if tab != "file" else "substr(s.body,1,80)"
+    # Session rows hover the whole body. File rows read post-body metadata from source_cards
+    # so SQLite never walks sources.body overflow pages.
     columns = (
-        f"s.id,s.kind,{held} AS preview,{_SHOWN_DEVICE} AS device_name,"
+        f"s.id,s.kind,s.body AS preview,{_SHOWN_DEVICE} AS device_name,"
         f"{_SHOWN_AGENT} AS agent_name,s.status,s.coverage,s.ingested_at,"
         "s.project_ref,s.filename,s.last_error,s.redacted,s.pipeline,"
         "IFNULL(s.turn_id,'') AS turn_id"
     )
     if status:
-        narrow = db().execute(
-            f"SELECT s.id AS id, IFNULL(s.pipeline,'') AS pipeline, IFNULL(s.status,'') AS status {joined} ORDER BY {_SOURCES_ORDER}",
-            args,
-        ).fetchall()
+        if tab == "file":
+            narrow = db().execute(
+                f"SELECT s.id AS id, c.id AS card_id, IFNULL(c.pipeline,'') AS pipeline, IFNULL(c.status,'') AS status "
+                f"FROM {_NAMED_SOURCES} LEFT JOIN source_cards c ON c.id = s.id WHERE {clause} ORDER BY {_SOURCES_ORDER}",
+                args,
+            ).fetchall()
+            missing_cards = [row["id"] for row in narrow if row["card_id"] is None]
+            if missing_cards:
+                # Only rows without a card need to read metadata after sources.body.
+                fallback = {}
+                for start in range(0, len(missing_cards), 500):
+                    batch = missing_cards[start : start + 500]
+                    marks = ",".join("?" * len(batch))
+                    for row in db().execute(
+                        f"SELECT s.id AS id, IFNULL(s.pipeline,'') AS pipeline, IFNULL(s.status,'') AS status "
+                        f"FROM sources s WHERE s.id IN ({marks})",
+                        batch,
+                    ).fetchall():
+                        fallback[row["id"]] = row
+                narrow = [
+                    fallback.get(row["id"], row) if row["card_id"] is None else row
+                    for row in narrow
+                ]
+        else:
+            narrow = db().execute(
+                f"SELECT s.id AS id, IFNULL(s.pipeline,'') AS pipeline, IFNULL(s.status,'') AS status {joined} ORDER BY {_SOURCES_ORDER}",
+                args,
+            ).fetchall()
         ids = [row["id"] for row in narrow if source_progress_matches(row["pipeline"], row["status"], status)]
         total = len(ids)
         current, pages, offset = _page_bounds(page, total, LIST_PAGE)
         chosen = ids[offset : offset + LIST_PAGE]
-        rows = _source_page(columns, chosen)
+        rows = _source_card_page(chosen) if tab == "file" else _source_page(columns, chosen)
     else:
         total = _sources_total(tab, query, kind, device, agent, project, session, turn, clause, args)
         current, pages, offset = _page_bounds(page, total, LIST_PAGE)
@@ -13723,7 +14941,7 @@ def list_sources(
                 [*args, LIST_PAGE, offset],
             ).fetchall()
         ]
-        rows = _source_page(columns, chosen)
+        rows = _source_card_page(chosen) if tab == "file" else _source_page(columns, chosen)
     out = []
     for row in rows:
         item = dict(row)
@@ -13806,19 +15024,73 @@ def distill_cost_for(source_id: str, *, turn_id: str = "") -> dict:
     return cost_mod.total_for_group(_cost_group_ids(source_id, turn_id))
 
 
+def _chunks(items: list[str], size: int = 400):
+    for start in range(0, len(items), size):
+        yield items[start : start + size]
+
+
+def _cost_groups_for_rows(rows: list[dict]) -> dict[str, list[str]]:
+    """Same groups as calling _cost_group_ids once per row, in a fixed number of queries."""
+    groups: dict[str, list[str]] = {}
+    prepared: list[tuple[str, str, str]] = []
+    pending_lookup: list[str] = []
+    for row in rows:
+        raw = str(row.get("id") or "")
+        sid = raw.strip()
+        turn = str(row.get("turn_id") or "").strip()
+        prepared.append((raw, sid, turn))
+        if sid and not turn:
+            pending_lookup.append(sid)
+    found: dict[str, str] = {}
+    if pending_lookup:
+        unique = list(dict.fromkeys(pending_lookup))
+        for chunk in _chunks(unique):
+            marks = ",".join("?" * len(chunk))
+            for item in db().execute(
+                f"SELECT id, turn_id FROM sources WHERE id IN ({marks})", chunk
+            ):
+                found[str(item["id"])] = str(item["turn_id"] or "").strip()
+    resolved: list[tuple[str, str, str]] = []
+    turns: list[str] = []
+    for raw, sid, turn in prepared:
+        if sid and not turn:
+            turn = found.get(sid, "")
+        resolved.append((raw, sid, turn))
+        if sid and turn:
+            turns.append(turn)
+    mates: dict[str, list[str]] = {}
+    for chunk in _chunks(list(dict.fromkeys(turns))):
+        marks = ",".join("?" * len(chunk))
+        for item in db().execute(
+            f"SELECT id, turn_id FROM sources WHERE turn_id IN ({marks})", chunk
+        ):
+            if not item["id"]:
+                continue
+            turn = str(item["turn_id"] or "").strip()
+            mates.setdefault(turn, []).append(str(item["id"]))
+    for raw, sid, turn in resolved:
+        if not sid:
+            groups[raw] = []
+            continue
+        if not turn:
+            groups[raw] = [sid]
+            continue
+        found_mates = mates.get(turn) or []
+        groups[raw] = found_mates or [sid]
+    return groups
+
+
 def attach_distill_costs(rows: list[dict]) -> None:
     """Fill cost_tokens / cost_money on list rows from the ledger."""
     from rogmem import cost as cost_mod
 
     if not rows:
         return
-    groups: dict[str, list[str]] = {}
+    groups = _cost_groups_for_rows(rows)
     ledger_ids: list[str] = []
     for row in rows:
         sid = str(row.get("id") or "")
-        group = _cost_group_ids(sid, str(row.get("turn_id") or ""))
-        groups[sid] = group
-        ledger_ids.extend(group)
+        ledger_ids.extend(groups.get(sid, []))
     parts = cost_mod.totals_for(ledger_ids)
     for row in rows:
         sid = str(row.get("id") or "")
@@ -13829,26 +15101,59 @@ def attach_distill_costs(rows: list[dict]) -> None:
         row["cost"] = total
 
 
+def _shown_name(agent_value, source_value) -> str:
+    """Match IFNULL(COALESCE(NULLIF(agent_value, ''), source_value), '')."""
+    if agent_value is not None and agent_value != "":
+        chosen = agent_value
+    else:
+        chosen = source_value
+    if chosen is None:
+        return ""
+    return str(chosen)
+
+
 def source_facets(tab: str) -> dict:
     """Filter values for one tab, from a single pass over that tab."""
 
-    where = "s.kind='file'" if tab == "file" else "s.kind!='file'"
-    rows = db().execute(
-        f"""SELECT IFNULL(s.kind, '') AS kind,
-                   IFNULL({_SHOWN_DEVICE}, '') AS device,
-                   IFNULL({_SHOWN_AGENT}, '') AS agent,
-                   IFNULL(s.project_ref, '') AS project,
-                   IFNULL(s.status, '') AS status
-            FROM {_NAMED_SOURCES}
-            WHERE {where}
-            GROUP BY 1, 2, 3, 4, 5"""
-    ).fetchall()
+    select = "SELECT DISTINCT kind, agent_id, device_name, agent_name, project_ref, status FROM sources WHERE "
+    if tab == "file":
+        sql = select + "kind='file'"
+    else:
+        # Two index ranges cover every kind except file, including kinds added later.
+        sql = select + "kind < 'file' UNION ALL " + select + "kind > 'file'"
+    rows = db().execute(sql).fetchall()
+    agents = {
+        row["id"]: row
+        for row in db().execute("SELECT id, device_name, display_name FROM agents")
+    }
+    kinds: set[str] = set()
+    devices: set[str] = set()
+    names: set[str] = set()
+    projects: set[str] = set()
+    statuses: set[str] = set()
+    for row in rows:
+        kind = "" if row["kind"] is None else str(row["kind"])
+        host = agents.get(row["agent_id"]) if row["agent_id"] else None
+        device = _shown_name(None if host is None else host["device_name"], row["device_name"])
+        agent = _shown_name(None if host is None else host["display_name"], row["agent_name"])
+        project = "" if row["project_ref"] is None else str(row["project_ref"])
+        status = "" if row["status"] is None else str(row["status"])
+        if kind:
+            kinds.add(kind)
+        if device:
+            devices.add(device)
+        if agent:
+            names.add(agent)
+        if project:
+            projects.add(project)
+        if status:
+            statuses.add(display_status(kind, status))
     return {
-        "kinds": sorted({row["kind"] for row in rows if row["kind"]}),
-        "devices": sorted({row["device"] for row in rows if row["device"]}),
-        "agents": sorted({row["agent"] for row in rows if row["agent"]}),
-        "projects": sorted({row["project"] for row in rows if row["project"]}),
-        "statuses": sorted({display_status(row["kind"], row["status"]) for row in rows if row["status"]}),
+        "kinds": sorted(kinds),
+        "devices": sorted(devices),
+        "agents": sorted(names),
+        "projects": sorted(projects),
+        "statuses": sorted(statuses),
     }
 
 
@@ -14550,9 +15855,9 @@ def _written_chapters(mapping: dict) -> dict:
     }
 
 
-def _thin_chapters_map(row) -> dict:
+def _thin_chapters_map(row, *, crystal=None) -> dict:
     """Production read: headings present in body_md. No preset chapter is invented."""
-    crystal = hydrate(row)
+    crystal = crystal if crystal is not None else hydrate(row)
     return _written_chapters(_parse_body_sections(crystal.body_md))
 
 
@@ -14575,9 +15880,9 @@ def _chapters_map(row) -> dict:
     return _written_chapters(chapters)
 
 
-def _summary_slots_from_row(row) -> dict:
+def _summary_slots_from_row(row, *, crystal=None) -> dict:
     """Thin envelope keys only. Leftover summary_json is not a read source."""
-    crystal = hydrate(row)
+    crystal = crystal if crystal is not None else hydrate(row)
     stored: dict = {}
     if crystal.summary:
         stored["概述"] = crystal.summary
@@ -14726,10 +16031,12 @@ def _parent_section(text: str, section: str) -> str:
 
 
 def crystal_detail(cid: str) -> dict | None:
-    row = db().execute("SELECT * FROM crystallizations WHERE id=?", (cid,)).fetchone()
+    con = db()
+    row = con.execute("SELECT * FROM crystallizations WHERE id=?", (cid,)).fetchone()
     if not row:
         return None
-    stored = _summary_slots_from_row(row)
+    hydrated = hydrate(row)
+    stored = _summary_slots_from_row(row, crystal=hydrated)
     birth = _birth_text(stored)
     if birth:
         stored["出生时间"] = birth
@@ -14737,13 +16044,13 @@ def crystal_detail(cid: str) -> dict | None:
         org = stored.get("所属组织及职务") or stored.get("所属组织")
         if org and org != "尚无来源":
             stored["所属组织及职务"] = org
-    stored["概述"] = _overview_from_row(row)
-    stored["别名"] = _aliases_from_row(row)
+    stored["概述"] = _overview_from_row(row, crystal=hydrated)
+    stored["别名"] = _aliases_from_row(row, crystal=hydrated)
     fields = summary_fields(row["type"], owner=row["id"] == "owner")
     summary = {key: stored.get(key) or "尚无来源" for key in fields}
     if stored.get("其他仓库"):
         summary["其他仓库"] = stored["其他仓库"]
-    chapters = _thin_chapters_map(row)
+    chapters = _thin_chapters_map(row, crystal=hydrated)
     field_marks, chapter_marks, bits = _statement_marks(row["id"])
     lede = [{"text": f"这是{row['type']}「{row['name']}」。", "marks": []}] + bits
     if not bits:
@@ -14754,9 +16061,10 @@ def crystal_detail(cid: str) -> dict | None:
             lede = lede[:2]
     from rogmem.wikilink import linked_pages, marked_titles, title_index
 
-    out_links, in_links = linked_pages(db(), row["id"])
-    index = title_index(db())
-    body = hydrate(row).body_md
+    out_links, in_links = linked_pages(con, row["id"])
+    index = title_index(con)
+    body = hydrated.body_md
+    sketch = str(getattr(hydrated, "sketch_md", "") or "")
     link_targets = {title: index.get(title) for title in marked_titles(body) if index.get(title)}
     return {
         "id": row["id"],
@@ -14774,11 +16082,11 @@ def crystal_detail(cid: str) -> dict | None:
         "link_targets": link_targets,
         "source_marks": {
             item["marker"]: item["source_id"]
-            for item in resolve_source_marks((body or "") + "\n" + str(getattr(hydrate(row), "sketch_md", "") or ""))
+            for item in resolve_source_marks((body or "") + "\n" + sketch, con=con)
             if item["source_id"]
         },
         "body_md": body,
-        "sketch_md": str(getattr(hydrate(row), "sketch_md", "") or ""),
+        "sketch_md": sketch,
         "body_updated_at": str(row["body_updated_at"] or "") if "body_updated_at" in row.keys() else "",
         "sketch_updated_at": str(row["sketch_updated_at"] or "") if "sketch_updated_at" in row.keys() else "",
     }
@@ -15048,7 +16356,6 @@ def confirmed_imports() -> list[str]:
 
 # ---------------------------------------------------------------------------
 # host_jobs — 目标设备绑定的历史导入作业
-# 设计稿：docs/reports/host-history-import-audit/design.md
 # 评审 PR #116：加入 lease_token fencing、allowlist error、maintenance sweep、
 # capability 精确集合解析、unknown/not-your-job 统一响应。
 # ---------------------------------------------------------------------------
@@ -15082,16 +16389,28 @@ def _hold_job_sessions(con, session_ids: set[str], job_id: str) -> None:
         )
 
 
-def _release_terminal_history(con) -> None:
-    """A finished import job may distill. A job that is still uploading may not."""
-    rows = con.execute(
-        "SELECT id FROM host_jobs WHERE status IN ('completed','failed','cancelled','expired')"
-    ).fetchall()
-    for row in rows:
-        con.execute(
+def _release_terminal_history(con=None, job_ids: list[str] | None = None) -> None:
+    """A finished import job may distill. A job that is still uploading may not.
+
+    Prefer passing job_ids collected on a read-only connection so the caller can
+    hold LOCK only for the short UPDATE batch.
+    """
+    if job_ids is None:
+        if con is None:
+            return
+        rows = con.execute(
+            "SELECT id FROM host_jobs WHERE status IN ('completed','failed','cancelled','expired')"
+        ).fetchall()
+        job_ids = [row["id"] for row in rows]
+        target = con
+    else:
+        target = con if con is not None else db()
+    for jid in job_ids:
+        target.execute(
             "UPDATE sources SET pair_ready=1, wait_until=NULL WHERE wait_until=?",
-            (history_hold(row["id"]),),
+            (history_hold(jid),),
         )
+
 
 # error class allowlist：客户端自报的 `last_error_class` 只接受这组标签；
 # 其余一律归 `unknown`，避免把 token / URL / 路径等 payload 片段落库。
@@ -15594,6 +16913,9 @@ def sweep_host_import_jobs(now: str | None = None) -> dict:
     - pending 作业到期 → expired。
     - claimed/running/partial 的 lease 过期 → 回 pending，清 token。
     - 回到 pending 后若 attempts >= max_attempts → 直接 failed。
+
+    Status flips stay in one short write txn. Releasing held history scans job ids on a
+    read-only connection, then updates sources in short locked batches.
     """
     stamp = now or utcnow()
     with LOCK:
@@ -15618,8 +16940,22 @@ def sweep_host_import_jobs(now: str | None = None) -> dict:
             (stamp,),
         )
         failed = cur_failed.rowcount or 0
-        _release_terminal_history(con)
         con.commit()
+    try:
+        with _readonly_connection() as ro:
+            terminal_ids = [
+                row["id"]
+                for row in ro.execute(
+                    "SELECT id FROM host_jobs WHERE status IN ('completed','failed','cancelled','expired')"
+                )
+            ]
+    except sqlite3.Error:
+        terminal_ids = []
+    for start in range(0, len(terminal_ids), 50):
+        batch = terminal_ids[start : start + 50]
+        with LOCK:
+            _release_terminal_history(db(), job_ids=batch)
+            db().commit()
     return {"ok": True, "expired": int(expired), "released": int(released), "failed": int(failed)}
 
 
@@ -15802,7 +17138,7 @@ def device_for_key(token: str, device_id: str | None) -> str:
         return ""
     digest = hashlib.sha256(text.encode()).hexdigest()
     row = db().execute(
-        "SELECT device_id FROM agents WHERE key_hash=? AND status='启用'",
+        "SELECT device_id FROM agents WHERE key_hash=? AND status='启用' AND id NOT GLOB 'remote-*'",
         (digest,),
     ).fetchone()
     if row is None:
@@ -15927,55 +17263,62 @@ def _pick_loose_host(hosts: list, agent_name: str, device_name: str):
 
 
 def _attribute_loose_turns() -> None:
-    """Stamp a host onto turns that never named one. Runs beside the page, not inside it."""
+    """Stamp a host onto turns that never named one. Runs beside the page, not inside it.
+
+    Host label tidy runs under a short LOCK. Unassigned-turn matching scans on a
+    read-only connection; each matched group is re-checked and written under a short
+    LOCK so maintain() cannot hold the write lock across a full sources GROUP BY.
+    """
     if _DB is None:
         return
     with LOCK:
         con = db()
         _tidy_host_labels(con)
+        con.commit()
+    with _readonly_connection() as ro:
         agents = [
             dict(row)
-            for row in con.execute(
+            for row in ro.execute(
                 """SELECT id, device_id, device_name, program, display_name, status FROM agents
                    WHERE status IN ('启用', '停用')"""
             )
         ]
-        _claim_unassigned_turns(con, agents)
-        _align_host_names(con)
-        con.commit()
-
-
-def _claim_unassigned_turns(con: sqlite3.Connection, agents: list[dict]) -> None:
-    """Give already stored turns the host they belong to. Does not move a turn that named one."""
-    hosts = [row for row in agents if row.get("status") in {"启用", "停用"}]
-    if not hosts:
-        return
-    groups = con.execute(
-        """SELECT IFNULL(device_name, '') AS device_name, IFNULL(agent_name, '') AS agent_name
-           FROM sources
-           WHERE kind IN ('user', 'agent', 'draft') AND (agent_id IS NULL OR agent_id = '')
-           GROUP BY IFNULL(device_name, ''), IFNULL(agent_name, '')"""
-    ).fetchall()
-    changed = False
+        hosts = [row for row in agents if row.get("status") in {"启用", "停用"}]
+        groups = []
+        if hosts:
+            groups = [
+                dict(row)
+                for row in ro.execute(
+                    """SELECT IFNULL(device_name, '') AS device_name, IFNULL(agent_name, '') AS agent_name
+                       FROM sources
+                       WHERE kind IN ('user', 'agent', 'draft') AND (agent_id IS NULL OR agent_id = '')
+                       GROUP BY IFNULL(device_name, ''), IFNULL(agent_name, '')"""
+                )
+            ]
     for group in groups:
         host = _pick_loose_host(hosts, group["agent_name"], group["device_name"])
         if host is None:
             continue
-        con.execute(
-            """UPDATE sources SET agent_id=?, device_id=?, device_name=?, agent_name=?
-               WHERE kind IN ('user', 'agent', 'draft') AND (agent_id IS NULL OR agent_id = '')
-                 AND IFNULL(agent_name, '')=? AND IFNULL(device_name, '')=?""",
-            (
-                host["id"],
-                host["device_id"],
-                host["device_name"],
-                host["display_name"],
-                group["agent_name"],
-                group["device_name"],
-            ),
-        )
-        changed = True
-    if changed:
+        wait_for_foreground_idle()
+        with LOCK:
+            con = db()
+            con.execute(
+                """UPDATE sources SET agent_id=?, device_id=?, device_name=?, agent_name=?
+                   WHERE kind IN ('user', 'agent', 'draft') AND (agent_id IS NULL OR agent_id = '')
+                     AND IFNULL(agent_name, '')=? AND IFNULL(device_name, '')=?""",
+                (
+                    host["id"],
+                    host["device_id"],
+                    host["device_name"],
+                    host["display_name"],
+                    group["agent_name"],
+                    group["device_name"],
+                ),
+            )
+            con.commit()
+    with LOCK:
+        con = db()
+        _align_host_names(con)
         con.commit()
 
 
@@ -16011,25 +17354,25 @@ def _count_turns(bucket: dict[str, int], found: int, lane: str) -> None:
 def _session_counts(con: sqlite3.Connection, agents: list[dict]) -> dict[str, dict[str, int]]:
     """Read the turns a host already has. Opening the page does not write."""
     counts = {agent["id"]: {"sessions": 0, "history": 0} for agent in agents}
-    for row in con.execute(
-        """SELECT agent_id, lane, COUNT(*) AS n FROM sources
-           WHERE kind IN ('user', 'agent') AND agent_id IS NOT NULL AND agent_id != ''
-           GROUP BY agent_id, lane"""
-    ):
-        bucket = counts.get(row["agent_id"])
-        if bucket is None:
-            continue
-        _count_turns(bucket, int(row["n"]), row["lane"] or "")
     hosts = [agent for agent in agents if agent.get("status") in {"启用", "停用"}]
-    loose = con.execute(
-        """SELECT IFNULL(device_name, '') AS device_name, IFNULL(agent_name, '') AS agent_name,
-                  lane, COUNT(*) AS n
+    for row in con.execute(
+        """SELECT kind, agent_id, device_name, agent_name, lane, COUNT(*) AS n
            FROM sources
-           WHERE kind IN ('user', 'agent') AND (agent_id IS NULL OR agent_id = '')
-           GROUP BY IFNULL(device_name, ''), IFNULL(agent_name, ''), lane"""
-    )
-    for row in loose:
-        host = _pick_loose_host(hosts, row["agent_name"], row["device_name"])
+           WHERE kind IN ('user', 'agent')
+           GROUP BY kind, agent_id, device_name, agent_name, lane"""
+    ):
+        agent_id = row["agent_id"]
+        if agent_id is not None and agent_id != "":
+            bucket = counts.get(agent_id)
+            if bucket is None:
+                continue
+            _count_turns(bucket, int(row["n"]), row["lane"] or "")
+            continue
+        host = _pick_loose_host(
+            hosts,
+            "" if row["agent_name"] is None else row["agent_name"],
+            "" if row["device_name"] is None else row["device_name"],
+        )
         if host is None:
             continue
         bucket = counts.get(host["id"])
@@ -16100,9 +17443,12 @@ def list_connected_hosts(
     for row in con.execute(
         """SELECT id, device_id, device_name, program, display_name, status, pubkey,
                   created_at, connected_at, last_used, COALESCE(call_count, 0) AS call_count,
-                  COALESCE(plugin_version, '') AS plugin_version, plugin_seen_at
+                  COALESCE(plugin_version, '') AS plugin_version, plugin_seen_at,
+                  COALESCE(last_channel, '') AS last_channel,
+                  CASE WHEN key_hash IS NOT NULL AND key_hash != '' THEN 1 ELSE 0 END AS has_key
            FROM agents
            WHERE status IN ('待放行', '待领取', '启用', '停用')
+             AND NOT (id GLOB 'remote-*' AND key_hash IS NULL)
            ORDER BY device_name, program, id"""
     ):
         item = dict(row)
@@ -16133,6 +17479,11 @@ def list_connected_hosts(
             connected_at, estimated = item.get("created_at") or "", True
         else:
             connected_at, estimated = "", False
+        raw_channel = str(item.get("last_channel") or "").strip()
+        channel = raw_channel if raw_channel in {"cloud", "local"} else (
+            "cloud" if str(item["id"]).startswith("remote-") else "local"
+        )
+        authorized = item["status"] == "启用" and bool(item.get("has_key"))
         prepared.append(
             {
                 "id": item["id"],
@@ -16144,6 +17495,10 @@ def list_connected_hosts(
                 "agent_name": item["display_name"],
                 "program": item["program"],
                 "status": item["status"],
+                "connection_channel": channel,
+                "connection_label": "云中继" if channel == "cloud" else "本地中继",
+                "authorized": authorized,
+                "auth_status": "已授权" if authorized else "未授权",
                 "code": item["code"],
                 "connected_at": connected_at,
                 "connected_estimated": estimated and bool(connected_at),
@@ -16674,10 +18029,6 @@ def rollback(crystal_id: str, revision_id: int | None = None) -> dict:
         con.commit()
     leaked = db().execute("SELECT body FROM sources WHERE redacted=1 AND body LIKE '%sk-live-%'").fetchone()
     return {"ok": True, "restored_secret": bool(leaked), "closed": closed}
-
-
-def alerts() -> list[dict]:
-    return [dict(r) for r in db().execute("SELECT id,created_at,message,open FROM alerts ORDER BY id DESC LIMIT 80")]
 
 
 def _apply_rejudge_update(con, field: str, old_text: str, new_text: str, quote: str, source, *, store=None, commit: bool = True) -> None:
@@ -17672,17 +19023,6 @@ def _stored_crystal_vector(row, model: str, digest: str) -> list[float] | None:
     return vec or None
 
 
-def _save_crystal_vector(crystal_id: str, model: str, digest: str, vec: list[float]) -> None:
-    try:
-        db().execute(
-            "UPDATE crystallizations SET vec_json=?, vec_digest=?, vec_model=? WHERE id=?",
-            (json.dumps(vec), digest, model, crystal_id),
-        )
-        db().commit()
-    except Exception:
-        pass
-
-
 def _crystal_vector_rows() -> list[dict]:
     """Embed each active page once per text. Distill must not re-embed the library every passage.
 
@@ -17695,7 +19035,9 @@ def _crystal_vector_rows() -> list[dict]:
     rows = list(db().execute("SELECT * FROM crystallizations WHERE status='active'"))
     pending: list[tuple[object, str, str, str]] = []
     packed: list[dict] = []
-    for row in rows:
+    for step, row in enumerate(rows, start=1):
+        if step % 20 == 0:
+            wait_for_foreground_idle()
         text = _crystal_embed_text(row)
         digest = hashlib.sha256(text.encode()).hexdigest()
         cache_key = f"{model}\n{row['id']}"
@@ -17711,16 +19053,43 @@ def _crystal_vector_rows() -> list[dict]:
         pending.append((row, cache_key, digest, text))
     if not pending:
         return packed
-    vectors = _embed_many([item[3] for item in pending])
-    if _EMBED == "fastembed" and all(vec is None for vec in vectors):
+    batch_size = max(1, int(_CRYSTAL_EMBED_BATCH))
+    any_vector = False
+    for start in range(0, len(pending), batch_size):
+        wait_for_foreground_idle()
+        chunk = pending[start : start + batch_size]
+        vectors = _embed_many([item[3] for item in chunk])
+        to_save: list[tuple[str, str, str, list[float]]] = []
+        for (row, cache_key, digest, _text), vec in zip(chunk, vectors):
+            if not vec:
+                continue
+            any_vector = True
+            _CRYSTAL_VEC_CACHE[cache_key] = (digest, vec)
+            to_save.append((row["id"], model, digest, vec))
+            packed.append({"id": row["id"], "type": row["type"], "name": row["name"] or "", "vec": vec})
+        if to_save:
+            try:
+                with LOCK:
+                    con = db()
+                    for cid, vec_model, vec_digest, vec in to_save:
+                        con.execute(
+                            "UPDATE crystallizations SET vec_json=?, vec_digest=?, vec_model=? WHERE id=?",
+                            (json.dumps(vec), vec_digest, vec_model, cid),
+                        )
+                    con.commit()
+            except Exception:
+                pass
+    if _EMBED == "fastembed" and not any_vector:
         raise RuntimeError("词条向量没有算出来")
-    for (row, cache_key, digest, _text), vec in zip(pending, vectors):
-        if not vec:
-            continue
-        _CRYSTAL_VEC_CACHE[cache_key] = (digest, vec)
-        _save_crystal_vector(row["id"], model, digest, vec)
-        packed.append({"id": row["id"], "type": row["type"], "name": row["name"] or "", "vec": vec})
     return packed
+
+
+def _reconcile_yield(step: int) -> float:
+    every = int(_RECONCILE_YIELD_EVERY)
+    pause = float(_RECONCILE_YIELD_SECONDS)
+    if every > 0 and pause > 0.0 and step > 0 and step % every == 0:
+        return yield_to_foreground(pause)
+    return wait_for_foreground_idle()
 
 
 def vector_merge_candidates(limit: int = MERGE_ASK_CAP) -> list[dict]:
@@ -17731,6 +19100,7 @@ def vector_merge_candidates(limit: int = MERGE_ASK_CAP) -> list[dict]:
         grouped.setdefault(item["type"], []).append(item)
     chosen: list[tuple[float, dict, dict]] = []
     seen: set[tuple[str, str]] = set()
+    steps = 0
     for group in grouped.values():
         nearest: dict[str, list[tuple[float, dict]]] = {item["id"]: [] for item in group}
         for index, left in enumerate(group):
@@ -17740,6 +19110,8 @@ def vector_merge_candidates(limit: int = MERGE_ASK_CAP) -> list[dict]:
                     continue
                 nearest[left["id"]].append((score, right))
                 nearest[right["id"]].append((score, left))
+            steps += 1
+            _reconcile_yield(steps)
         for item in group:
             nearest[item["id"]].sort(key=lambda pair: pair[0], reverse=True)
             for score, other in nearest[item["id"]][:MERGE_NEIGHBOR_K]:
@@ -17872,15 +19244,16 @@ def _patrol_wikilinks(con) -> int:
         con.execute("SELECT id, body_md, revision FROM crystallizations WHERE status='active'")
     )
     changed = 0
-    for row in rows:
+    for step, row in enumerate(rows, start=1):
+        _reconcile_yield(step)
         cid = row["id"]
         body = row["body_md"] or ""
         revised = align_wikilinks(body, index, cid)
         if revised == body:
-            # One page, one commit. Holding edges for the whole patrol kept the
-            # write lock up and made every MCP door and admin read wait.
-            sync_wikilinks(con, cid, body, active=True, index=index)
-            con.commit()
+            # Only commit when edges actually changed; avoiding no-op commits prevents
+            # unnecessary WAL churn and NAS fsync pressure across hundreds of unchanged pages.
+            if sync_wikilinks(con, cid, body, active=True, index=index):
+                con.commit()
             continue
         before = int(row["revision"] or 0)
 
@@ -17925,17 +19298,32 @@ def reconcile_new_crystals() -> dict:
     三个过程都要走遍整库，所以都不在 ``engine.LOCK`` 里跑：一页一提交，锁里只留
     最后那条记账。整库巡检抱着锁，控制台就跟着巡检一起停，实测一次抱了 136 秒。
     """
+    started = time.monotonic()
+    waited = 0.0
     since = _reconcile_since()
     con = db()
-    with LOCK:
-        rows = list(con.execute("SELECT * FROM crystallizations WHERE status='active' AND id!='owner'"))
-        recent = {row["id"] for row in rows if (_crystal_born_at(con, row["id"]) or "") >= since}
+    waited += wait_for_foreground_idle()
+    with _readonly_connection() as ro:
+        active_ids = [
+            row["id"]
+            for row in ro.execute("SELECT id FROM crystallizations WHERE status='active' AND id!='owner'")
+        ]
+        recent: set[str] = set()
+        for step, cid in enumerate(active_ids, start=1):
+            if step % 20 == 0:
+                waited += wait_for_foreground_idle()
+            if (_crystal_born_at(ro, cid) or "") >= since:
+                recent.add(cid)
+    waited += wait_for_foreground_idle()
     folded = _fold_label_overlaps(con, recent)
+    waited += wait_for_foreground_idle()
     pending = _reconcile_ask_queue(con, recent)
-    with LOCK:
-        for item in pending:
-            _record_possible_once(con, item)
-        con.commit()
+    if pending:
+        with LOCK:
+            for item in pending:
+                _record_possible_once(con, item)
+            con.commit()
+    waited += wait_for_foreground_idle()
     seen = {tuple(sorted((item["a"], item["b"]))) for item in pending}
     for item in vector_merge_candidates(MERGE_ASK_CAP):
         key = tuple(sorted((item["a"], item["b"])))
@@ -17950,6 +19338,7 @@ def reconcile_new_crystals() -> dict:
     judge = _judge_model("merge")
     can_ask = bool(judge and str(judge[1] or "").strip())
     for item in pending:
+        wait_for_foreground_idle()
         answer = ""
         if can_ask:
             try:
@@ -17988,6 +19377,13 @@ def reconcile_new_crystals() -> dict:
             )
         _mark_reconciled()
         con.commit()
+    elapsed = time.monotonic() - started
+    if elapsed >= 1.0:
+        print(
+            f"ROGMEM_BG reconcile elapsed={elapsed:.2f}s waited={waited:.2f}s folded={folded} "
+            f"asked={asked} merged={model_merged} links={linked}",
+            flush=True,
+        )
     return {"folded": folded, "asked": asked, "merged": model_merged, "links": linked}
 
 
@@ -18154,7 +19550,22 @@ def _consolidate_page(cid: str, now: datetime) -> str:
                 partial=True,
                 lead=PAGE_BATCH_NOTE,
             )
-    except (AuthPause, ProviderRefused):
+    except AuthPause:
+        return "paused"
+    except ProviderRefused as exc:
+        # 调整输入的确定性拒绝：记原因并停手，不反复调用，也不挡住后面的页面。
+        # 鉴权/额度/限流等可恢复故障仍暂停整轮整理。
+        if getattr(exc, "reason", "") == "input_rejected":
+            msg = str(exc)[:200]
+            _backlog_close(
+                ids,
+                cid,
+                name,
+                "失败",
+                f"整理队列 {len(ids)} 份草稿因供应商要求调整输入未并进「{name}」：{msg}"[:500],
+                msg or "input_rejected",
+            )
+            return "rejected"
         return "paused"
     except MergeOverCap as exc:
         _backlog_fail(ids, cid, name, str(exc), over_cap=True)
@@ -18278,18 +19689,36 @@ def consolidate_backlog(*, force: bool = False, now: datetime | None = None) -> 
 
 
 def run_scheduled_reconcile() -> dict | None:
-    """Every few hours, and once after each pack, fold same-named pages and align wiki links.
+    """Every few hours, and once after a reconcile-logic upgrade, fold pages and align wiki links.
 
     Identical written names do not wait on the embedder. Vector neighbors do.
-    The build stamp stays empty until that vector pass actually runs.
+    The logic version stamp stays empty until that vector pass actually runs. Ordinary code
+    releases that only bump ``product_version()`` do not force a full-DB rescan on restart.
     """
-    from rogmem.version import product_version
-
+    global _RECONCILE_DEFERRED_SINCE
+    now = time.monotonic()
+    if foreground_busy():
+        if _RECONCILE_DEFERRED_SINCE <= 0.0:
+            _RECONCILE_DEFERRED_SINCE = now
+        if now - _RECONCILE_DEFERRED_SINCE < _RECONCILE_MAX_DEFER_SECONDS:
+            return None
+    else:
+        _RECONCILE_DEFERRED_SINCE = 0.0
     try:
         consolidate_backlog()
     except Exception as exc:  # noqa: BLE001 - parked drafts wait for the next tick
         print(f"ROGMEM_SCHEDULE backlog {type(exc).__name__}", flush=True)
-    fresh = get_setting("reconcile_build") != product_version()
+    if _RECONCILE_STAGGER_UNTIL > 0.0 and time.monotonic() < _RECONCILE_STAGGER_UNTIL:
+        return None
+    if _VEC_RELOAD.locked():
+        return None
+    if foreground_busy():
+        if _RECONCILE_DEFERRED_SINCE <= 0.0:
+            _RECONCILE_DEFERRED_SINCE = time.monotonic()
+        if time.monotonic() - _RECONCILE_DEFERRED_SINCE < _RECONCILE_MAX_DEFER_SECONDS:
+            return None
+    _RECONCILE_DEFERRED_SINCE = 0.0
+    fresh = get_setting("reconcile_logic_version") != RECONCILE_LOGIC_VERSION
     due = reconcile_due()
     if not fresh and not due:
         return None
@@ -18310,11 +19739,11 @@ def run_scheduled_reconcile() -> dict | None:
                 (utcnow(), "词条整合", f"这次没有跑完：{type(exc).__name__}"[:200]),
             )
             _mark_reconciled()
-            set_setting("reconcile_build", product_version())
+            set_setting("reconcile_logic_version", RECONCILE_LOGIC_VERSION)
             con.commit()
         return None
     with LOCK:
-        set_setting("reconcile_build", product_version())
+        set_setting("reconcile_logic_version", RECONCILE_LOGIC_VERSION)
         db().commit()
     return result
 
@@ -18327,9 +19756,11 @@ def sweep(scheduled: bool = False) -> dict:
     会被抱上几分钟；这段时间里所有别的写——包括管理台生成准入凭证——都会被
     "database is locked" 拒掉。某一段抛异常就回滚并记账，不能把槽位留在手里。
     """
-    with _SWEEP_LOCK:
-        con = db()
-        try:
+    started_at = time.monotonic()
+    waited = 0.0
+    con = db()
+    try:
+        with _SWEEP_LOCK:
             with LOCK:
                 cur = con.execute("UPDATE queue SET state='queued', next_at=NULL, attempts=0 WHERE state='failed'")
                 requeued = cur.rowcount
@@ -18345,45 +19776,58 @@ def sweep(scheduled: bool = False) -> dict:
             con.commit()
             started = _move_started_features(con)
             con.commit()
-            refreshed = 0
-            for row in con.execute("SELECT id, type, name FROM crystallizations"):
-                if _persist_overview(
-                    con,
-                    row["id"],
-                    row["type"],
-                    row["name"],
-                    holder="sweep:overview",
-                ):
-                    refreshed += 1
-            note = f"重开失败项 {requeued} 条，重写概述 {refreshed} 篇，再裁决 {rejudged} 条，可能同一实体 {possible} 对，辨认 {identified} 对，合并 {merged} 篇，划掉特性 {struck} 篇，开工 {started} 篇"
-            if scheduled:
-                note = "到点触发。" + note
-            with LOCK:
-                con.execute(
-                    "INSERT INTO decisions(created_at,kind,detail) VALUES(?,?,?)",
-                    (utcnow(), "清扫", note),
-                )
-                con.commit()
-            return {
-                "scheduled": scheduled,
-                "requeued": requeued,
-                "overviews": refreshed,
-                "rejudged": rejudged,
-                "possible": possible,
-                "identified": identified,
-                "merged": merged,
-                "struck": struck,
-                "started": started,
-            }
-        except Exception as exc:
-            con.rollback()
-            with LOCK:
-                con.execute(
-                    "INSERT INTO decisions(created_at,kind,detail) VALUES(?,?,?)",
-                    (utcnow(), "清扫", f"这次没有跑完：{type(exc).__name__}"[:200]),
-                )
-                con.commit()
-            raise
+            overview_rows = [
+                (row["id"], row["type"], row["name"])
+                for row in con.execute("SELECT id, type, name FROM crystallizations")
+            ]
+        # Refresh overviews OUTSIDE _SWEEP_LOCK so yielding to foreground traffic (including
+        # POST /admin/api/sweep) can never cause lock-inversion deadlock.
+        refreshed = 0
+        for cid, ctype, name in overview_rows:
+            waited += wait_for_foreground_idle()
+            if _persist_overview(
+                con,
+                cid,
+                ctype,
+                name,
+                holder="sweep:overview",
+            ):
+                refreshed += 1
+        note = f"重开失败项 {requeued} 条，重写概述 {refreshed} 篇，再裁决 {rejudged} 条，可能同一实体 {possible} 对，辨认 {identified} 对，合并 {merged} 篇，划掉特性 {struck} 篇，开工 {started} 篇"
+        if scheduled:
+            note = "到点触发。" + note
+        with LOCK:
+            con.execute(
+                "INSERT INTO decisions(created_at,kind,detail) VALUES(?,?,?)",
+                (utcnow(), "清扫", note),
+            )
+            con.commit()
+        elapsed = time.monotonic() - started_at
+        if elapsed >= 1.0:
+            print(
+                f"ROGMEM_BG sweep elapsed={elapsed:.2f}s waited={waited:.2f}s overviews={refreshed}",
+                flush=True,
+            )
+        return {
+            "scheduled": scheduled,
+            "requeued": requeued,
+            "overviews": refreshed,
+            "rejudged": rejudged,
+            "possible": possible,
+            "identified": identified,
+            "merged": merged,
+            "struck": struck,
+            "started": started,
+        }
+    except Exception as exc:
+        con.rollback()
+        with LOCK:
+            con.execute(
+                "INSERT INTO decisions(created_at,kind,detail) VALUES(?,?,?)",
+                (utcnow(), "清扫", f"这次没有跑完：{type(exc).__name__}"[:200]),
+            )
+            con.commit()
+        raise
 
 
 def run_scheduled_sweep() -> dict | None:
@@ -20152,32 +21596,124 @@ def _now_iso() -> str:
 
 
 def _source_fingerprint(url: str) -> str:
-    """Stable 16-hex fingerprint of a source URL. Empty for empty input.
+    """Stable 16-hex fingerprint of a source URL and release line.
 
     All caches that embed a tag or an ETag must be stamped with this
     fingerprint; any read that sees a stale fingerprint must discard
     the cache rather than carry it across a source switch.
     """
     import hashlib
+    from rogmem.version import release_channel
 
     text = (url or "").strip()
     if not text:
         return ""
-    return hashlib.sha256(text.encode("utf-8")).hexdigest()[:16]
+    return hashlib.sha256(f"{release_channel()}\n{text}".encode("utf-8")).hexdigest()[:16]
 
 
 def release_source_url() -> str:
-    """Env override wins over the DB setting."""
-    from rogmem.release_source import ENV_SOURCE_URL
+    """An explicit HTTPS manifest wins. Never anonymously query a private repo."""
+    from rogmem.release_source import ENV_SOURCE_URL, PUBLIC_RELEASES_URL
+    from rogmem.version import line_suffix
 
-    env = os.environ.get(ENV_SOURCE_URL, "").strip()
-    if env:
-        return env
-    return (get_setting("release_source_url") or "").strip()
+    configured = os.environ.get(ENV_SOURCE_URL, "").strip() or get_setting("release_source_url").strip()
+    return configured or (PUBLIC_RELEASES_URL if line_suffix() == "PUB" else "")
 
 
 def _current_fingerprint() -> str:
     return _source_fingerprint(release_source_url())
+
+
+def _signed_release_message() -> dict:
+    from rogmem.release_signature import verified_message
+
+    stored = get_setting("release_dev_signed")
+    if not stored:
+        return {}
+    try:
+        envelope = json.loads(stored)
+    except ValueError:
+        return {}
+    return verified_message(envelope, "snapshot", _HUB_PUBLIC, stored=True) or {}
+
+
+def signed_release(envelope: dict, operation: str) -> tuple[int, dict]:
+    """Separate from admin and custom sources. A receipt only confirms the same signed observation."""
+    from rogmem.release_signature import verified_message
+
+    message = verified_message(envelope, operation, _HUB_PUBLIC)
+    if not message:
+        return 403, {"ok": False}
+    stamp = message["checked_at"]
+    with LOCK:
+        # Fixed-width UTC timestamps form a persistent high-water mark. Serialize
+        # decisions across threads and processes, including after a restart.
+        con = db()
+        con.execute("BEGIN IMMEDIATE")
+        try:
+            if operation == "snapshot":
+                if stamp <= get_setting("release_dev_signed_at"):
+                    con.rollback()
+                    return 409, {"ok": False}
+                set_setting("release_dev_signed", json.dumps(envelope))
+                set_setting("release_dev_signed_at", stamp)
+                result = {"ok": True, "snapshot_at": stamp}
+            else:
+                stored = _signed_release_message()
+                if stored != message or stamp <= get_setting("release_dev_receipt_at"):
+                    con.rollback()
+                    return 409, {"ok": False}
+                set_setting("release_dev_receipt_at", stamp)
+                result = {"ok": True, **stored}
+            con.commit()
+        except Exception:
+            con.rollback()
+            raise
+    return 200, result
+
+
+def sync_release_snapshot(snapshot: dict) -> dict:
+    """Accept only a signed-in publisher's minimal private observation, not arbitrary settings."""
+    from rogmem.release_parser import select_latest_from_tags
+    from rogmem.version import PRIVATE_RELEASE_REPO, line_suffix
+
+    invalid = {"ok": False, "error": "私仓核对结果无效或已过期"}
+    if (
+        line_suffix() != "DEV"
+        or not isinstance(snapshot, dict)
+        or snapshot.get("repository") != PRIVATE_RELEASE_REPO
+    ):
+        return invalid
+    tag = snapshot.get("tag", "")
+    kind = snapshot.get("error_kind", "")
+    stamp = snapshot.get("checked_at")
+    if not isinstance(stamp, str) or not re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,6})?Z", stamp):
+        return invalid
+    try:
+        checked = datetime.fromisoformat(stamp.replace("Z", "+00:00"))
+    except ValueError:
+        return invalid
+    if checked > datetime.now(timezone.utc) + timedelta(minutes=5):
+        return invalid
+    if kind:
+        if kind not in ("private_unavailable", "line_absent") or tag:
+            return invalid
+    elif not isinstance(tag, str) or not tag or len(tag) > 100 or select_latest_from_tags([tag], "DEV") != tag:
+        return invalid
+    with _RELEASE_LOCK:
+        previous = json.loads(get_setting("release_dev_snapshot") or "{}")
+        last = previous.get("failed_at") or previous.get("checked_at")
+        if last and checked <= datetime.fromisoformat(last.replace("Z", "+00:00")):
+            return invalid
+        if kind:
+            saved = dict(previous, error_kind=kind, failed_at=stamp)
+        else:
+            saved = {"tag": tag, "checked_at": stamp}
+        set_setting("release_dev_snapshot", json.dumps(saved))
+        db().commit()
+    # Explicit manifest installations still perform their regular source check.
+    result = refresh_release()
+    return {**result, "synced": True, "snapshot_at": stamp}
 
 
 def release_view() -> dict:
@@ -20188,11 +21724,20 @@ def release_view() -> dict:
     against this source" rather than showing a stale tag. This never
     mutates state — the next successful probe repopulates the row.
     """
-    from rogmem.release_parser import present
-    from rogmem.release_source import SourceError, validate_source_url
-    from rogmem.version import product_version
+    from urllib.parse import urlsplit
+
+    from rogmem.release_parser import present, snapshot_view
+    from rogmem.release_signature import PIN
+    from rogmem.release_source import PUBLIC_RELEASES_URL, SourceError, validate_source_url
+    from rogmem.version import PUBLIC_RELEASE_REPO, line_suffix, product_version
 
     url = release_source_url()
+    private = line_suffix() == "DEV"
+    snapshot = {}
+    if private:
+        snapshot = _signed_release_message() if PIN.exists() else json.loads(get_setting("release_dev_snapshot") or "{}")
+    if not url and private:
+        return snapshot_view(product_version(), snapshot)
     stored_kind = get_setting("release_error_kind") or ""
     stored_message = get_setting("release_error") or ""
     stored_fingerprint = get_setting("release_source_fingerprint") or ""
@@ -20225,15 +21770,24 @@ def release_view() -> dict:
                 latest = ""
                 last_success_at = ""
                 last_fail_at = ""
-    return present(
+    view = present(
         product_version(),
         latest=latest,
         last_success_at=last_success_at,
         last_fail_at=last_fail_at,
         error_kind=error_kind,
         error_message=error_message,
-        source_url=url,
+        # A configured path or query can contain a signed access URL.
+        source_url=urlsplit(url).hostname if url and error_kind != "config_invalid" else "",
     )
+    if url == PUBLIC_RELEASES_URL and line_suffix() == "PUB":
+        view["repository"] = PUBLIC_RELEASE_REPO
+        view["source_url"] = url
+    elif url:
+        view["custom_manifest"] = True
+        if snapshot:
+            view["publisher_snapshot"] = snapshot_view(product_version(), snapshot)
+    return view
 
 
 def _remember_release_success(tag: str, etag: str, fingerprint: str) -> None:
@@ -20302,6 +21856,8 @@ def _next_probe_due_seconds() -> float:
 
 
 def _probe_due() -> bool:
+    if _current_fingerprint() != get_setting("release_source_fingerprint"):
+        return True
     try:
         last = float(get_setting("release_probe_unix") or "0")
     except ValueError:
@@ -20331,6 +21887,8 @@ def _manual_cooldown_seconds() -> float:
 
 
 def _manual_cooled() -> bool:
+    if _current_fingerprint() != get_setting("release_source_fingerprint"):
+        return False
     try:
         last = float(get_setting("release_manual_unix") or "0")
     except ValueError:
@@ -20349,9 +21907,14 @@ def _apply_outcome_for_source(outcome, fingerprint: str) -> bool:
     from rogmem.release_parser import error_text, online_tag
     from rogmem.version import line_suffix
 
-    if fingerprint and fingerprint != _current_fingerprint():
+    if fingerprint != _current_fingerprint():
         return False
+    if fingerprint != get_setting("release_source_fingerprint"):
+        _clear_release_cache()
     kind = outcome.kind
+    if kind == "ok" and outcome.tag:
+        _remember_release_success(outcome.tag, "", fingerprint)
+        return True
     if kind == "ok":
         try:
             manifest = parse_manifest(outcome.body or b"")
@@ -20360,7 +21923,7 @@ def _apply_outcome_for_source(outcome, fingerprint: str) -> bool:
             return False
         line = line_suffix()
         tag = online_tag(
-            [entry.tag for entry in manifest.releases],
+            [entry.tag for entry in manifest.releases if entry.channel == "stable"],
             line,
             manifest.stable_latest,
         )
@@ -20370,6 +21933,9 @@ def _apply_outcome_for_source(outcome, fingerprint: str) -> bool:
         _remember_release_success(tag, outcome.etag, fingerprint)
         return True
     if kind == "not_modified":
+        if not get_setting("release_latest") or not get_setting("release_etag"):
+            _remember_release_failure("schema", "", fingerprint)
+            return False
         _remember_release_not_modified(fingerprint)
         return True
     _remember_release_failure(kind, error_text(kind), fingerprint)
@@ -20381,19 +21947,25 @@ def _read_holding() -> bool:
     from rogmem.release_source import (
         DEFAULT_CONNECT_TIMEOUT,
         DEFAULT_READ_TIMEOUT,
+        PUBLIC_RELEASES_URL,
         SourceError,
         fetch_manifest,
+        fetch_public_releases,
         validate_source_url,
     )
+    from rogmem.version import line_suffix
 
     url = release_source_url()
     fingerprint = _source_fingerprint(url)
+    if url == PUBLIC_RELEASES_URL and line_suffix() == "PUB":
+        return _apply_outcome_for_source(fetch_public_releases(), fingerprint)
     if not url:
-        _remember_release_failure("config_missing", "", fingerprint)
         return False
     try:
         validate_source_url(url)
     except SourceError as error:
+        if fingerprint != get_setting("release_source_fingerprint"):
+            _clear_release_cache()
         _remember_release_failure("config_invalid", str(error), fingerprint)
         return False
     stored_fingerprint = get_setting("release_source_fingerprint") or ""
@@ -20433,6 +22005,8 @@ def finish_release_probe(timeout: float = 5) -> None:
 
 
 def probe_release_if_due() -> None:
+    if not release_source_url():
+        return
     if not _probe_due():
         return
     if not _RELEASE_LOCK.acquire(blocking=False):
@@ -20448,6 +22022,8 @@ def probe_release_if_due() -> None:
 def refresh_release() -> dict:
     """Manual button. Bounded on both success and failure (see
     ``_manual_cooldown_seconds``)."""
+    if not release_source_url():
+        return {"ok": True, "cached_only": True, "view": release_view()}
     if _manual_cooled():
         return {"ok": True, "cooled": True, "view": release_view()}
     if not _RELEASE_LOCK.acquire(blocking=False):
@@ -20488,7 +22064,6 @@ def set_release_source_url(url: str) -> dict:
     from rogmem.release_source import SourceError, validate_source_url
 
     cleaned = (url or "").strip()
-    previous = (get_setting("release_source_url") or "").strip()
     if not cleaned:
         _clear_release_cache()
         set_setting("release_source_url", "")
@@ -20500,10 +22075,11 @@ def set_release_source_url(url: str) -> dict:
         validate_source_url(cleaned)
     except SourceError as error:
         return {"ok": False, "error": str(error), "error_kind": error.kind}
-    if cleaned != previous:
+    fingerprint = _source_fingerprint(cleaned)
+    if fingerprint != get_setting("release_source_fingerprint"):
         _clear_release_cache()
     set_setting("release_source_url", cleaned)
-    set_setting("release_source_fingerprint", _source_fingerprint(cleaned))
+    set_setting("release_source_fingerprint", fingerprint)
     set_setting("release_error_kind", "")
     set_setting("release_error", "")
     set_setting("release_probe_unix", "0")

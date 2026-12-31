@@ -14,7 +14,7 @@ import secrets
 import threading
 import time
 from pathlib import Path
-from urllib.parse import quote
+from urllib.parse import parse_qs, quote
 
 from mcp.server.fastmcp import FastMCP
 from starlette.requests import Request
@@ -77,6 +77,10 @@ def _admin_ok(request: Request) -> bool:
             return True
     except (KeyError, OSError, RuntimeError):
         return False
+    return _signed_admin(request)
+
+
+def _signed_admin(request: Request) -> bool:
     token = request.cookies.get(_COOKIE, "")
     if not token:
         return False
@@ -223,6 +227,24 @@ async def healthz(_request: Request) -> Response:
     return JSONResponse(engine.health_snapshot())
 
 
+@mcp.custom_route("/release/dev/snapshot", methods=["POST"])
+@mcp.custom_route("/release/dev/receipt", methods=["POST"])
+async def signed_release(request: Request) -> Response:
+    # Not an admin session. Only a valid publisher signature authorizes these two messages.
+    raw = bytearray()
+    async for chunk in request.stream():
+        if len(raw) + len(chunk) > 2048:
+            return JSONResponse({"ok": False}, status_code=413)
+        raw.extend(chunk)
+    try:
+        envelope = json.loads(raw)
+    except (ValueError, RecursionError):
+        return JSONResponse({"ok": False}, status_code=400)
+    operation = request.url.path.rsplit("/", 1)[-1]
+    status, result = await asyncio.to_thread(engine.signed_release, envelope, operation)
+    return JSONResponse(result, status_code=status, headers={"Cache-Control": "no-store"})
+
+
 @mcp.custom_route("/metrics", methods=["GET"])
 async def metrics_prometheus(_request: Request) -> Response:
     """Prometheus text exposition. May touch the DB; not a liveness probe."""
@@ -342,7 +364,20 @@ async def enroll_reclaim(request: Request) -> Response:
 async def enroll_redeem(request: Request) -> Response:
     data = await request.json()
     presented = str(data.get("ticket") or "").strip()
-    if presented:
+    if presented.startswith("rg2."):
+        # Cloud-relay Ed25519-signed ticket: supports both admission redemption and
+        # read-only self-check probe tickets (probe=True never writes DB or issues keys).
+        from rogmem import mcp_relay, remote_mcp
+
+        public_key = remote_mcp.hub_public_key()
+        payload = mcp_relay.verify_enroll_ticket(public_key, presented) if public_key is not None else None
+        if payload is None:
+            return JSONResponse({"ok": False, "error": "票据无效或已过期"}, status_code=403)
+        if payload.get("probe") is True:
+            return JSONResponse({"ok": True, "probe": True, "hub": str(payload.get("hub") or engine.hub_id())})
+        if str(payload.get("secret") or "").strip() != str(data.get("grant") or "").strip():
+            return JSONResponse({"ok": False, "error": "凭证与票据不一致"}, status_code=403)
+    elif presented:
         # A new client redeems with the whole ticket. The hub re-checks its own
         # signature and binds the grant to that ticket, so a forged entrance
         # policy or a swapped credential cannot be replayed here. Legacy clients
@@ -362,6 +397,31 @@ async def enroll_redeem(request: Request) -> Response:
         str(data.get("pubkey") or ""),
     )
     return JSONResponse(result, status_code=200 if result.get("ok") else 403)
+
+
+def _remote_admin(request: Request) -> bool:
+    from rogmem import remote_mcp
+
+    origin = _normalized_origin(request.headers.get("origin", ""))
+    return bool(origin and origin[0] == "https" and _same_origin_or_safe(request)
+                and not _password_bypass() and remote_mcp.available(request.path_params.get("aid"))
+                and _admin_ok(request))
+
+
+@mcp.custom_route("/admin/api/remote-mcp", methods=["POST"])
+async def remote_settings(request: Request) -> Response:
+    from rogmem import remote_mcp
+
+    if not await asyncio.to_thread(_remote_admin, request):
+        return JSONResponse({"error": "请在正式中枢自设管理口令后，通过 HTTPS 登录操作"}, status_code=403)
+    try:
+        data = await request.json()
+        if not isinstance(data, dict):
+            raise ValueError
+        result = await asyncio.to_thread(remote_mcp.manage, data)
+    except (ValueError, TypeError):
+        return JSONResponse({"error": "请检查配对地址、连接状态或客户端名称"}, status_code=400)
+    return JSONResponse(result, headers={"Cache-Control": "no-store"})
 
 
 @mcp.custom_route("/admin/api/enroll-grants", methods=["POST"])
@@ -427,7 +487,8 @@ async def admin_login(request: Request) -> Response:
         # 已经登录就进记忆星图。还没有会话时停在口令页，不再跳过口令。
         if _admin_ok(request):
             return RedirectResponse("/admin/graph", status_code=302)
-        return HTMLResponse(_login_page())
+        page = await asyncio.to_thread(_login_page)
+        return HTMLResponse(page, headers={"Cache-Control": "no-store"})
     data = await _body(request)
     password = str(data.get("password") or "")
     if not engine.admin_login(password):
@@ -451,7 +512,15 @@ async def admin_home(_request: Request) -> Response:
 
 
 def _guard(request: Request) -> Response | None:
+    if getattr(getattr(request, "state", None), "admin_authed", False):
+        return None
     if _admin_ok(request):
+        state = getattr(request, "state", None)
+        if state is not None:
+            try:
+                state.admin_authed = True
+            except Exception:
+                pass
         return None
     if request.url.path.startswith("/admin/api/"):
         return JSONResponse({"error": "未登录"}, status_code=401)
@@ -1197,6 +1266,36 @@ async def host_presence(request: Request) -> Response:
     return JSONResponse({"ok": True})
 
 
+@mcp.custom_route("/host/incidents", methods=["POST"])
+async def host_incidents_upload(request: Request) -> Response:
+    """Idempotent batch upload of host local black-box incidents (does not bump last_used)."""
+    from rogmem import health_telemetry
+
+    header = request.headers.get("authorization", "")
+    token = header[7:] if header.startswith("Bearer ") else ""
+    device = await asyncio.to_thread(engine.device_for_key, token, _device(request))
+    if not device:
+        return JSONResponse({"ok": False, "error": "未授权"}, status_code=401)
+    try:
+        data = await request.json()
+    except Exception:
+        return JSONResponse({"ok": False, "error": "bad-json"}, status_code=400)
+    events = data.get("events") if isinstance(data, dict) else None
+    if not isinstance(events, list):
+        return JSONResponse({"ok": False, "error": "events-required"}, status_code=400)
+
+    def _write():
+        with engine.LOCK:
+            return health_telemetry.ingest_host_incidents(
+                engine.db(),
+                events,
+                default_device_id=str(device),
+            )
+
+    result = await asyncio.to_thread(_write)
+    return JSONResponse(result)
+
+
 @mcp.custom_route("/admin/api/plugin-gap", methods=["GET"])
 async def admin_plugin_gap(request: Request) -> Response:
     """Is one reported plugin id behind. Used by the page after loopback whoami."""
@@ -1288,8 +1387,9 @@ def _run_graph() -> dict:
 
 @mcp.custom_route("/admin/api/graph", methods=["GET"])
 async def admin_graph_api(request: Request) -> Response:
-    if not _admin_ok(request):
-        return JSONResponse({"error": "未登录"}, status_code=401)
+    denied = _guard(request)
+    if denied:
+        return denied
     loop = asyncio.get_running_loop()
     return JSONResponse(await loop.run_in_executor(_GRAPH_POOL, _run_graph))
 
@@ -1354,7 +1454,8 @@ async def admin_basic(request: Request) -> Response:
         return denied
     cfg = engine.basic_config()
     cfg.update(engine.collect_config())
-    return HTMLResponse(ui.basic_page(cfg))
+    page = await asyncio.to_thread(ui.basic_page, cfg)
+    return HTMLResponse(page, headers={"Cache-Control": "no-store"})
 
 
 @mcp.custom_route("/admin/settings/pipeline", methods=["GET"])
@@ -1570,6 +1671,8 @@ async def disable(request: Request) -> Response:
     denied = _guard(request)
     if denied:
         return denied
+    if request.path_params["aid"].startswith("remote-") and not _remote_admin(request):
+        return Response(status_code=403)
     engine.disable_agent(request.path_params["aid"])
     return JSONResponse({"ok": True})
 
@@ -1579,6 +1682,8 @@ async def enable(request: Request) -> Response:
     denied = _guard(request)
     if denied:
         return denied
+    if request.path_params["aid"].startswith("remote-") and not _remote_admin(request):
+        return Response(status_code=403)
     result = engine.enable_agent(request.path_params["aid"])
     return JSONResponse(result, status_code=200 if result.get("ok") else 400)
 
@@ -1852,7 +1957,19 @@ async def refresh_release_now(request: Request) -> Response:
     denied = _guard(request)
     if denied:
         return denied
-    result = await asyncio.to_thread(engine.refresh_release)
+    try:
+        data = await _body(request) if await request.body() else {}
+    except (ValueError, RecursionError):
+        return JSONResponse({"ok": False}, status_code=400)
+    if not isinstance(data, dict):
+        return JSONResponse({"ok": False}, status_code=400)
+    if "snapshot" in data:
+        # A passwordless console or a gateway session is not publisher authorization.
+        if not _signed_admin(request):
+            return JSONResponse({"ok": False, "error": "需要中枢管理会话"}, status_code=401)
+        result = await asyncio.to_thread(engine.sync_release_snapshot, data["snapshot"])
+    else:
+        result = await asyncio.to_thread(engine.refresh_release)
     view = result.get("view") or {}
     result["html"] = ui._about_line_html(view)
     return JSONResponse(result, status_code=200 if result.get("ok") else 400)
@@ -2024,7 +2141,7 @@ def off_loop(fn):
     return wrapped
 
 
-def _run_core(budget: int, project: str, before: str) -> str:
+def _run_core(budget: int, project: str, before: str, exclude_session: str = "") -> str:
     failed = True
     con = None
     try:
@@ -2035,7 +2152,9 @@ def _run_core(budget: int, project: str, before: str) -> str:
             return 1 if time.monotonic() >= deadline else 0
 
         con.set_progress_handler(progress, 10000)
-        payload = engine.core_memory(engine.core_budget_for(budget), project, before=before)
+        payload = engine.core_memory(
+            engine.core_budget_for(budget), project, before=before, exclude_session=exclude_session
+        )
         failed = False
     finally:
         if con is not None:
@@ -2047,8 +2166,8 @@ def _run_core(budget: int, project: str, before: str) -> str:
     return json.dumps(payload, ensure_ascii=False)
 
 
-def _core_identity(budget: int, project: str, before: str) -> tuple:
-    return (int(budget or 0), project or "", before or "")
+def _core_identity(budget: int, project: str, before: str, exclude_session: str = "") -> tuple:
+    return (int(budget or 0), project or "", before or "", exclude_session or "")
 
 
 def _recall_core(key: tuple, max_age: float) -> str | None:
@@ -2066,9 +2185,9 @@ def _remember_core(key: tuple, text: str) -> None:
         _core_kept[key] = (time.time(), text)
 
 
-def _run_and_keep(key: tuple, budget: int, project: str, before: str) -> str:
+def _run_and_keep(key: tuple, budget: int, project: str, before: str, exclude_session: str = "") -> str:
     """Remember the packet before the future is done, so the next caller does not start another read."""
-    text = _run_core(budget, project, before)
+    text = _run_core(budget, project, before, exclude_session)
     if isinstance(text, str):
         _remember_core(key, text)
     return text
@@ -2080,8 +2199,8 @@ def _flight_for(key: tuple) -> concurrent.futures.Future:
         flight = _core_flights.get(key)
         if flight is not None and not flight.done():
             return flight
-        budget, project, before = key
-        flight = _TOOL_POOL.submit(_run_and_keep, key, budget, project, before)
+        budget, project, before, exclude_session = key
+        flight = _TOOL_POOL.submit(_run_and_keep, key, budget, project, before, exclude_session)
         _core_flights[key] = flight
 
         def done(fut, key=key) -> None:
@@ -2089,13 +2208,15 @@ def _flight_for(key: tuple) -> concurrent.futures.Future:
                 if _core_flights.get(key) is fut:
                     _core_flights.pop(key, None)
 
-        flight.add_done_callback(done)
-        return flight
+    # Registered outside the lock: a read that already failed runs this callback at once,
+    # and the callback takes the same non-reentrant lock.
+    flight.add_done_callback(done)
+    return flight
 
 
-async def _answer_core(budget: int, project: str, before: str) -> str:
+async def _answer_core(budget: int, project: str, before: str, exclude_session: str = "") -> str:
     """One shared read. A packet already in hand is the answer; a slow archive is not a timeout for everyone after it."""
-    key = _core_identity(budget, project, before)
+    key = _core_identity(budget, project, before, exclude_session)
     result = _recall_core(key, _CORE_FRESH)
     if result is None:
         flight = _flight_for(key)
@@ -2122,9 +2243,15 @@ async def _answer_core(budget: int, project: str, before: str) -> str:
 
 
 @mcp.tool()
-async def core(budget: int = 0, project: str = "", before: str = "") -> str:
-    """装入历史包。budget 为 0 时用基础设置里的新会话字数。本对话已有成功返回时禁止再调，除非 before 是上次给出的续读位置。"""
-    return await _answer_core(budget, project, before)
+async def core(budget: int = 0, project: str = "", before: str = "", exclude_session: str = "") -> str:
+    """装入历史包。budget 为 0 时用基础设置里的新会话字数。本对话已有成功返回时禁止再调，除非 before 是上次给出的续读位置。最近摘录每条带 session_id，sessions 按会话归组这些摘录的 source_id。exclude_session 填当前会话标识时，最近摘录不含该会话，续读时照传。"""
+    from rogmem import health_telemetry
+
+    t0 = time.perf_counter()
+    try:
+        return await _answer_core(budget, project, before, exclude_session)
+    finally:
+        health_telemetry.record_request_latency("mcp_core", (time.perf_counter() - t0) * 1000.0)
 
 
 def _with_plugin_verdict(result: str) -> str:
@@ -2167,9 +2294,32 @@ def search(query: str, limit: int = 5, trace: bool = False) -> str:
 
     trace=True 时附带各路命中、cap 与 RRF/证据计数诊断，默认关闭。
     """
-    payload = engine.search(query, limit, trace=bool(trace))
-    _count_memory_read()
-    return json.dumps(payload, ensure_ascii=False)
+    from rogmem import health_telemetry
+
+    from rogmem import recall_audit
+
+    agent = CURRENT.get()
+    caller = str(agent["id"]) if agent is not None else ""
+    host_name = ""
+    device_id = ""
+    if agent is not None:
+        try:
+            host_name = str(agent["program"] or "")
+            device_id = str(agent["device_id"] or "")
+        except (KeyError, IndexError, TypeError):
+            host_name = ""
+            device_id = ""
+    tok = health_telemetry.CURRENT_SEARCH_CALLER.set(caller)
+    meta_tok = recall_audit.set_search_meta(session_key=caller, host_name=host_name, device_id=device_id)
+    t0 = time.perf_counter()
+    try:
+        payload = engine.search(query, limit, trace=bool(trace))
+        _count_memory_read()
+        return json.dumps(payload, ensure_ascii=False)
+    finally:
+        recall_audit.reset_search_meta(meta_tok)
+        health_telemetry.CURRENT_SEARCH_CALLER.reset(tok)
+        health_telemetry.record_request_latency("mcp_search", (time.perf_counter() - t0) * 1000.0)
 
 
 @mcp.tool()
@@ -2248,6 +2398,57 @@ def read_revisions(crystal: str) -> str:
         return json.dumps({"error": "未授权"}, ensure_ascii=False)
     payload = engine.revisions_for_agent(crystal)
     _count_memory_read()
+    return json.dumps(payload, ensure_ascii=False)
+
+
+@mcp.tool()
+@off_loop
+def health_metrics(window: str = "24h") -> str:
+    """只读读取中枢运行时健康度 5 组核心指标与超阈值异常摘要。window 支持 24h 或 7d。不返回私密原文。"""
+    from rogmem import health_telemetry
+
+    if CURRENT.get() is None:
+        return json.dumps({"error": "未授权"}, ensure_ascii=False)
+    payload = health_telemetry.compute_health_metrics(engine.db(), window=window)
+    return json.dumps(payload, ensure_ascii=False)
+
+
+@mcp.tool()
+@off_loop
+def host_exception_logs(
+    device_id: str = "",
+    host_name: str = "",
+    error_category: str = "",
+    window: str = "7d",
+    page: int = 1,
+    page_size: int = 20,
+) -> str:
+    """只读分页查询补传到中枢的宿主断联/降级异常日志。支持按设备、宿主、错误类型与窗口过滤，不返回私密原文。"""
+    from rogmem import health_telemetry
+
+    if CURRENT.get() is None:
+        return json.dumps({"error": "未授权"}, ensure_ascii=False)
+    payload = health_telemetry.query_host_incidents(
+        engine.db(),
+        device_id=device_id,
+        host_name=host_name,
+        error_category=error_category,
+        window=window,
+        page=page,
+        page_size=page_size,
+    )
+    return json.dumps(payload, ensure_ascii=False)
+
+
+@mcp.tool()
+@off_loop
+def recall_audit(window: str = "7d") -> str:
+    """只读读取近期召回审计摘要、失败模式聚簇计数及对应 search_event_id 样本。不返回记忆原文。"""
+    from rogmem import recall_audit as recall_audit_mod
+
+    if CURRENT.get() is None:
+        return json.dumps({"error": "未授权"}, ensure_ascii=False)
+    payload = recall_audit_mod.query_recall_audit(engine.db(), window=window)
     return json.dumps(payload, ensure_ascii=False)
 
 
@@ -2437,8 +2638,9 @@ _BEARER_PROTECTED_PREFIXES = ("/mcp", "/host/jobs/", "/skills")
 
 
 class BearerGate:
-    def __init__(self, app):
+    def __init__(self, app, *, remote_prefix=""):
         self.app = app
+        self.remote_prefix = remote_prefix
 
     async def __call__(self, scope, receive, send):
         if scope.get("type") == "http" and any(
@@ -2451,14 +2653,29 @@ class BearerGate:
             agent = None
             if token.startswith("Bearer "):
                 path = scope.get("path", "")
-                lookup = (
-                    engine.agent_for_skill_use
-                    if scope.get("method") == "POST" and path == "/skills/uses"
-                    else engine.agent_by_token
-                )
-                agent = await asyncio.get_running_loop().run_in_executor(
-                    _GATE_POOL, lookup, token[7:], device
-                )
+                is_skill_use = scope.get("method") == "POST" and path == "/skills/uses"
+                if self.remote_prefix and path != "/mcp":
+                    agent = None
+                elif is_skill_use:
+                    agent = await asyncio.get_running_loop().run_in_executor(
+                        _GATE_POOL, engine.agent_for_skill_use, token[7:], device
+                    )
+                else:
+                    channel = "cloud" if self.remote_prefix else ("local" if path == "/mcp" else "")
+                    agent = await asyncio.get_running_loop().run_in_executor(
+                        _GATE_POOL,
+                        lambda: engine.agent_by_token(token[7:], device, channel=channel),
+                    )
+                if agent is not None:
+                    # Only the outbound worker constructs a paired gate. No HTTP
+                    # header can opt an ordinary request into this namespace.
+                    # Authorized hosts are accepted over both cloud and local relay on /mcp.
+                    aid = str(agent["id"])
+                    if self.remote_prefix:
+                        if path != "/mcp" or (aid.startswith("remote-") and not aid.startswith(self.remote_prefix)):
+                            agent = None
+                    elif aid.startswith("remote-") and path != "/mcp":
+                        agent = None
             if agent is not None:
                 try:
                     client = scope.get("client")
@@ -2498,6 +2715,8 @@ def _rate_bucket(method: str, path: str) -> tuple[str, str] | None:
         return "enroll-claim", "enroll"
     if path == "/admin/login":
         return "admin-login", "admin"
+    if path in {"/release/dev/snapshot", "/release/dev/receipt"}:
+        return "release-sync", "admin"
     if path.startswith("/admin/api/"):
         return "admin-write", "admin"
     return None
@@ -2556,6 +2775,79 @@ def _login_asset(path: str) -> bool:
     return False
 
 
+_FG_EXCLUDED_EXACT = frozenset(
+    {
+        "/healthz",
+        "/health",
+        "/metrics",
+        "/metrics.json",
+        "/plugin.json",
+        "/host/presence",
+        "/host/incidents",
+        "/favicon.ico",
+        "/robots.txt",
+        "/index.html",
+        "/host-client",
+        "/host-client.whl",
+        "/host-bootstrap",
+        "/admin/api/diag/write-lock",
+        "/admin/api/sources/progress",
+        "/admin/api/sources/latest",
+        "/admin/api/hosts/progress",
+        "/admin/api/plugin-gap",
+    }
+)
+_FG_EXCLUDED_PREFIXES = ("/admin/static/", "/static/")
+
+
+def _is_foreground_priority_request(scope: dict) -> bool:
+    """Return True only for real foreground user/MCP traffic, excluding polls, probes, and static assets."""
+    if scope.get("type") != "http":
+        return False
+    path = scope.get("path", "") or ""
+    if path in _FG_EXCLUDED_EXACT or path.startswith(_FG_EXCLUDED_PREFIXES):
+        return False
+    method = (scope.get("method") or "GET").upper()
+    if method == "GET" and path == "/admin/api/hosts/jobs":
+        return False
+    raw_qs = scope.get("query_string") or b""
+    if raw_qs:
+        try:
+            qs = raw_qs.decode("latin-1")
+        except Exception:
+            qs = ""
+        if qs:
+            params = parse_qs(qs, keep_blank_values=True)
+            if "1" in params.get("observe", ()):
+                return False
+            if "queue" in params.get("part", ()):
+                return False
+    return True
+
+
+class ForegroundGate:
+    """Track active foreground HTTP requests so heavy background tasks yield during traffic."""
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if not _is_foreground_priority_request(scope):
+            await self.app(scope, receive, send)
+            return
+        from rogmem import health_telemetry
+
+        group = health_telemetry.classify_route_group(scope.get("path", "") or "")
+        t0 = time.perf_counter() if group else 0.0
+        token = engine.foreground_enter()
+        try:
+            await self.app(scope, receive, send)
+        finally:
+            engine.foreground_exit(token)
+            if group:
+                health_telemetry.record_request_latency(group, (time.perf_counter() - t0) * 1000.0)
+
+
 class AdminGate:
     def __init__(self, app):
         self.app = app
@@ -2574,12 +2866,16 @@ class AdminGate:
                         response = RedirectResponse("/admin/login", status_code=302)
                     await response(scope, receive, send)
                     return
+                scope.setdefault("state", {})["admin_authed"] = True
         await self.app(scope, receive, send)
 
 
 def build_app():
+    from rogmem import remote_mcp
+
     app = mcp.streamable_http_app()
-    return ChannelMark(RateGate(AdminGate(BearerGate(app))))
+    remote_mcp.attach(app)
+    return ChannelMark(ForegroundGate(RateGate(AdminGate(BearerGate(app)))))
 
 
 def _poll_seconds() -> float:
@@ -2639,6 +2935,9 @@ def _distill_loop(stop: threading.Event | None = None) -> None:
             elif stop.wait(wait):
                 break
             continue
+        engine.wait_for_foreground_idle(max_wait=5.0, stop=stop)
+        if stop is not None and stop.is_set():
+            break
         if _admit_distill(engine.distill_concurrency()):
             try:
                 engine.pump_one()
@@ -2687,8 +2986,24 @@ _MAINTENANCE_EVERY = {
     "sweep": 20.0,
     "host_import": 15.0,
     "maintain": 30.0,
+    "recall_audit": 60.0,
 }
 _MAINTENANCE_LAST: dict[str, float] = {}
+_MAINTENANCE_DEFERRED_SINCE: dict[str, float] = {}
+MAINTENANCE_MAX_DEFER_SECONDS = 30.0
+STARTUP_MAINTENANCE_DELAY = 30.0
+STARTUP_VEC_DELAY = 35.0
+STARTUP_OPENING_DELAY = 45.0
+STARTUP_BACKFILL_DELAY = 75.0
+STARTUP_RECONCILE_DELAY = 120.0
+
+
+def _seed_maintenance_stagger(delay: float = STARTUP_MAINTENANCE_DELAY) -> None:
+    """Delay the first maintenance burst after boot so startup smoke checks do not queue behind LOCK."""
+    now = time.monotonic()
+    for name, interval in _MAINTENANCE_EVERY.items():
+        if name not in _MAINTENANCE_LAST:
+            _MAINTENANCE_LAST[name] = now + max(0.0, delay - interval)
 
 
 def _maintenance_steps():
@@ -2704,6 +3019,7 @@ def _maintenance_steps():
         ("sweep", lambda: engine.run_scheduled_sweep()),
         ("host_import", lambda: engine.sweep_host_import_jobs()),
         ("maintain", lambda: engine.maintain()),
+        ("recall_audit", lambda: __import__("rogmem.recall_audit", fromlist=["start_scheduled_recall_jobs"]).start_scheduled_recall_jobs()),
     )
 
 
@@ -2738,6 +3054,11 @@ def run_maintenance_tick(quiet_until: dict[str, float] | None = None) -> None:
     for name, fn in _maintenance_steps():
         if now - _MAINTENANCE_LAST.get(name, 0.0) < _MAINTENANCE_EVERY.get(name, 15.0):
             continue
+        if engine.foreground_busy():
+            first_deferred = _MAINTENANCE_DEFERRED_SINCE.setdefault(name, now)
+            if now - first_deferred < MAINTENANCE_MAX_DEFER_SECONDS:
+                continue
+        _MAINTENANCE_DEFERRED_SINCE.pop(name, None)
         _MAINTENANCE_LAST[name] = now
         _run_guarded(name, fn, window)
 
@@ -2791,7 +3112,12 @@ def run_reconcile_tick(quiet_until: dict[str, float] | None = None) -> None:
     _run_guarded("reconcile", engine.run_scheduled_reconcile, quiet_until if quiet_until is not None else {})
 
 
-def _reconcile_loop(stop: threading.Event | None = None) -> None:
+def _reconcile_loop(stop: threading.Event | None = None, initial_delay: float = 0.0) -> None:
+    if initial_delay > 0:
+        if stop is None:
+            time.sleep(initial_delay)
+        elif stop.wait(initial_delay):
+            return
     quiet: dict[str, float] = {}
     while stop is None or not stop.is_set():
         try:
@@ -2805,7 +3131,10 @@ def _reconcile_loop(stop: threading.Event | None = None) -> None:
             break
 
 
-def start_reconcile_loop(stop: threading.Event | None = None) -> threading.Thread:
+def start_reconcile_loop(
+    stop: threading.Event | None = None,
+    initial_delay: float = 0.0,
+) -> threading.Thread:
     """Fold same-named pages on their own thread. A stuck scan cannot pause it.
 
     A private loop (one that is given stop) does not replace the process loop.
@@ -2816,7 +3145,7 @@ def start_reconcile_loop(stop: threading.Event | None = None) -> threading.Threa
     if stop is not None:
         thread = threading.Thread(
             target=_reconcile_loop,
-            kwargs={"stop": stop},
+            kwargs={"stop": stop, "initial_delay": initial_delay},
             daemon=True,
             name="rogmem-reconcile",
         )
@@ -2827,7 +3156,7 @@ def start_reconcile_loop(stop: threading.Event | None = None) -> threading.Threa
             return _RECONCILE_THREAD
         thread = threading.Thread(
             target=_reconcile_loop,
-            kwargs={"stop": None},
+            kwargs={"stop": None, "initial_delay": initial_delay},
             daemon=True,
             name="rogmem-reconcile",
         )
@@ -2856,21 +3185,45 @@ def _ingest_loop(stop: threading.Event | None = None) -> None:
     while stop is None or not stop.is_set():
         try:
             for source_id in engine.pending_ingests(2):
+                engine.wait_for_foreground_idle(max_wait=5.0, stop=stop)
+                if stop is not None and stop.is_set():
+                    break
                 engine.ingest_queued(source_id)
         except Exception as exc:
             print("ROGMEM_INGEST " + type(exc).__name__, flush=True)
         time.sleep(_INGEST_IDLE)
 
 
+def _deferred_startup_worker(
+    vec_delay: float = STARTUP_VEC_DELAY,
+    backfill_delay: float = STARTUP_BACKFILL_DELAY,
+) -> None:
+    """Run vector preload and one-time startup backfills after uvicorn is already serving."""
+    if vec_delay > 0:
+        time.sleep(vec_delay)
+    try:
+        engine._load_vecs()
+    except Exception as exc:
+        print(f"ROGMEM_DEFERRED_VECS {type(exc).__name__}", flush=True)
+    rem = max(0.0, backfill_delay - max(0.0, vec_delay))
+    if rem > 0:
+        time.sleep(rem)
+    try:
+        engine.run_deferred_startup_backfills()
+    except Exception as exc:
+        print(f"ROGMEM_DEFERRED_BACKFILL {type(exc).__name__}", flush=True)
+
+
 def worker() -> None:
     n = engine.distill_concurrency()
     print("ROGMEM_DISTILL_CONCURRENCY " + str(n), flush=True)
+    _seed_maintenance_stagger()
     start_distill_workers(n)
     start_ingest_worker()
     # Start probes before the first maintenance tick. A scan that never returns
     # must not be what keeps the first probe from running.
     start_probe_loop()
-    start_reconcile_loop()
+    start_reconcile_loop(initial_delay=STARTUP_RECONCILE_DELAY)
     quiet: dict[str, float] = {}
     while True:
         run_maintenance_tick(quiet)
@@ -2884,13 +3237,24 @@ def main() -> None:
 
     data = Path(os.environ.get("ROGMEM_DATA", "/data"))
     scan = Path(os.environ.get("ROGMEM_SCAN", "/scan"))
-    engine.connect(data, scan)
+    engine.connect(data, scan, defer_backfills=True)
     os.environ["ROGMEM_DATA"] = str(data)
-    threading.Thread(target=engine.opening_backfill_loop, daemon=True, name="rogmem-opening-backfill").start()
+    threading.Thread(
+        target=engine.opening_backfill_loop,
+        kwargs={"initial_delay": STARTUP_OPENING_DELAY},
+        daemon=True,
+        name="rogmem-opening-backfill",
+    ).start()
+    threading.Thread(target=_deferred_startup_worker, daemon=True, name="rogmem-deferred-startup").start()
     threading.Thread(target=_load_embed, daemon=True).start()
     threading.Thread(target=worker, daemon=True).start()
     print("ROGMEM_LISTEN " + os.environ.get("PORT", "18080"), flush=True)
-    uvicorn.run(build_app(), host="0.0.0.0", port=int(os.environ.get("PORT", "18080")), lifespan="on")
+    try:
+        uvicorn.run(build_app(), host="0.0.0.0", port=int(os.environ.get("PORT", "18080")), lifespan="on")
+    finally:
+        from rogmem import recall_audit as recall_audit_mod
+
+        recall_audit_mod.shutdown_writer(timeout=5.0)
 
 
 def _load_embed() -> None:

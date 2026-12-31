@@ -63,7 +63,10 @@ CREATE TABLE IF NOT EXISTS source_cards (
   pipeline TEXT NOT NULL DEFAULT '',
   status TEXT NOT NULL DEFAULT '',
   body_chars INTEGER NOT NULL DEFAULT 0,
-  body_preview TEXT NOT NULL DEFAULT ''
+  body_preview TEXT NOT NULL DEFAULT '',
+  coverage TEXT NOT NULL DEFAULT '',
+  last_error TEXT NOT NULL DEFAULT '',
+  redacted INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS source_openings (
@@ -71,7 +74,8 @@ CREATE TABLE IF NOT EXISTS source_openings (
   kind TEXT NOT NULL DEFAULT '',
   event_at TEXT NOT NULL DEFAULT '',
   project_ref TEXT NOT NULL DEFAULT '',
-  excerpt TEXT NOT NULL DEFAULT ''
+  excerpt TEXT NOT NULL DEFAULT '',
+  session_id TEXT NOT NULL DEFAULT ''
 );
 
 CREATE INDEX IF NOT EXISTS source_openings_recent
@@ -103,9 +107,16 @@ CREATE INDEX IF NOT EXISTS sources_recent_turn
 ON sources(IFNULL(event_at, ''), id, kind, IFNULL(project_ref, ''))
 WHERE redacted = 0 AND kind IN ('user', 'agent');
 CREATE INDEX IF NOT EXISTS sources_ingested ON sources(ingested_at, id);
+CREATE INDEX IF NOT EXISTS sources_session_seq ON sources(session_id, msg_seq)
+WHERE IFNULL(session_id, '') != '' AND msg_seq IS NOT NULL;
 -- 文件导入按内容摘要查重、读取线程按状态取队头：两处都在写锁里，不能扫全表。
 CREATE INDEX IF NOT EXISTS sources_content_hash ON sources(content_hash);
 CREATE INDEX IF NOT EXISTS sources_status_ingested ON sources(status, ingested_at, id);
+-- 管理页热点：按回合取成本分组、按类型倒序翻文件、筛选项与宿主会话计数都走覆盖索引。
+CREATE INDEX IF NOT EXISTS sources_turn_id ON sources(turn_id);
+CREATE INDEX IF NOT EXISTS sources_kind_ingested ON sources(kind, ingested_at, id);
+CREATE INDEX IF NOT EXISTS sources_facet ON sources(kind, agent_id, device_name, agent_name, project_ref, status);
+CREATE INDEX IF NOT EXISTS sources_session_counts ON sources(kind, agent_id, lane, device_name, agent_name);
 
 CREATE TABLE IF NOT EXISTS chunks (
   id INTEGER PRIMARY KEY,
@@ -121,8 +132,15 @@ CREATE TABLE IF NOT EXISTS chunks (
 );
 
 CREATE INDEX IF NOT EXISTS chunks_source ON chunks(source_id);
+-- 文件列表与进度轮询统计子切片总数，走覆盖部分索引，不回表碰 text / vec_json 溢出页。
+CREATE INDEX IF NOT EXISTS chunks_child_source ON chunks(source_id, role)
+WHERE role != 'parent';
 -- 还差向量的切片。热轮询每轮都要问一次「谁还缺向量」，没有它就得全表扫。
 CREATE INDEX IF NOT EXISTS chunks_missing_vec ON chunks(source_id)
+WHERE role != 'parent' AND vec_json IS NULL;
+-- 仅收录 vec_json 为空的子切片，因此索引内的 vec_json 恒为 NULL，不复制向量正文。
+-- 保留原有 chunks_missing_vec，维持热轮询的执行计划。
+CREATE INDEX IF NOT EXISTS chunks_child_missing_vec ON chunks(source_id, role, vec_json)
 WHERE role != 'parent' AND vec_json IS NULL;
 
 CREATE VIRTUAL TABLE IF NOT EXISTS fts_chunk USING fts5(chunk_id UNINDEXED, text, tokenize='unicode61');
@@ -456,3 +474,82 @@ CREATE INDEX IF NOT EXISTS queue_waiting ON queue(state, id);
 CREATE INDEX IF NOT EXISTS queue_leased ON queue(state, superseded, leased_until);
 -- 到期的 failed 行按 next_at 复位，每轮只取一段，不整批改写。
 CREATE INDEX IF NOT EXISTS queue_due ON queue(state, next_at, id);
+
+CREATE TABLE IF NOT EXISTS host_incidents (
+  event_id TEXT PRIMARY KEY,
+  occurred_at TEXT NOT NULL,
+  received_at TEXT NOT NULL,
+  device_id TEXT NOT NULL DEFAULT '',
+  host_name TEXT NOT NULL DEFAULT '',
+  plugin_version TEXT NOT NULL DEFAULT '',
+  target_url TEXT NOT NULL DEFAULT '',
+  error_category TEXT NOT NULL DEFAULT '',
+  error_code TEXT NOT NULL DEFAULT '',
+  stale_age_seconds INTEGER,
+  detail TEXT NOT NULL DEFAULT '',
+  reporter_agent_id TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS host_incidents_occurred ON host_incidents(occurred_at DESC, event_id);
+CREATE INDEX IF NOT EXISTS host_incidents_device_host ON host_incidents(device_id, host_name, occurred_at DESC);
+CREATE INDEX IF NOT EXISTS host_incidents_category ON host_incidents(error_category, occurred_at DESC);
+
+CREATE TABLE IF NOT EXISTS search_events (
+  search_event_id TEXT PRIMARY KEY,
+  occurred_at TEXT NOT NULL,
+  session_key TEXT NOT NULL DEFAULT '',
+  host_name TEXT NOT NULL DEFAULT '',
+  device_id TEXT NOT NULL DEFAULT '',
+  query TEXT NOT NULL DEFAULT '',
+  hits_summary TEXT NOT NULL DEFAULT '[]',
+  hit_crystal_ids TEXT NOT NULL DEFAULT '[]',
+  latency_ms REAL NOT NULL DEFAULT 0,
+  hit_count INTEGER NOT NULL DEFAULT 0,
+  empty_hit INTEGER NOT NULL DEFAULT 0,
+  reformulated INTEGER NOT NULL DEFAULT 0,
+  low_score_edge INTEGER NOT NULL DEFAULT 0,
+  top_score REAL,
+  result_limit INTEGER NOT NULL DEFAULT 5,
+  audited_at TEXT
+);
+CREATE INDEX IF NOT EXISTS search_events_occurred ON search_events(occurred_at DESC, search_event_id);
+CREATE INDEX IF NOT EXISTS search_events_session ON search_events(session_key, occurred_at DESC);
+
+CREATE TABLE IF NOT EXISTS recall_audits (
+  search_event_id TEXT PRIMARY KEY,
+  audited_at TEXT NOT NULL,
+  day_key TEXT NOT NULL,
+  signal_tags TEXT NOT NULL DEFAULT '',
+  verdict TEXT NOT NULL DEFAULT '',
+  failure_mode TEXT NOT NULL DEFAULT 'none',
+  missed_crystal_ids TEXT NOT NULL DEFAULT '[]',
+  reason TEXT NOT NULL DEFAULT '',
+  tokens_used INTEGER NOT NULL DEFAULT 0,
+  status TEXT NOT NULL DEFAULT 'done'
+);
+CREATE INDEX IF NOT EXISTS recall_audits_day ON recall_audits(day_key, failure_mode);
+
+CREATE TABLE IF NOT EXISTS recall_audit_budget (
+  day_key TEXT PRIMARY KEY,
+  items_used INTEGER NOT NULL DEFAULT 0,
+  tokens_used INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS weekly_live_questions (
+  question_id TEXT PRIMARY KEY,
+  week_key TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  query TEXT NOT NULL DEFAULT '',
+  target_crystal_id TEXT NOT NULL DEFAULT '',
+  dimension TEXT NOT NULL DEFAULT '',
+  expected_focus TEXT NOT NULL DEFAULT '',
+  evaluated_at TEXT,
+  recalled INTEGER,
+  retired_at TEXT
+);
+CREATE INDEX IF NOT EXISTS weekly_live_questions_week ON weekly_live_questions(week_key, retired_at);
+
+CREATE TABLE IF NOT EXISTS recall_job_state (
+  job_name TEXT PRIMARY KEY,
+  last_key TEXT NOT NULL DEFAULT '',
+  updated_at TEXT NOT NULL DEFAULT ''
+);
